@@ -9,6 +9,7 @@ import anthropic
 import httpx2
 from anthropic import DefaultHttpxClient
 
+from taskbot import draft as draft_step, plan as plan_step, readiness as readiness_step
 from taskbot.adf import adf_to_markdown, markdown_to_adf
 from taskbot.config import DEFAULT_COLUMN_NAMES, DEFAULT_ISSUE_TYPES, Config
 from taskbot.jira import JiraClient
@@ -207,17 +208,41 @@ def verdict(criteria=(), story=None, out_of_scope=None, pointers=None):
     }
 
 
+def drafted(
+    story="As a customer, I want a refund in the currency I paid in, so that I get back what I paid.",
+    criteria=("A refund of a EUR payment is issued in EUR.", "A refund never changes the payment's currency."),
+    out_of_scope=("Partial refunds.",),
+    assumptions=("Refunds are issued for the full amount.",),
+):
+    """A draft answer: the specification the model writes for a ticket without criteria."""
+    return {
+        "story": story,
+        "acceptance_criteria": list(criteria),
+        "out_of_scope": list(out_of_scope),
+        "assumptions": list(assumptions),
+    }
+
+
+_REQUEST_KINDS = {
+    readiness_step.SYSTEM_PROMPT: "readiness",
+    draft_step.SYSTEM_PROMPT: "draft",
+    plan_step.SYSTEM_PROMPT: "plan",
+}
+
+
 class FakeClaude:
     """A real Anthropic client whose requests are answered locally.
 
-    `verdict` answers readiness checks and `plan` answers plan requests.
-    Statuses in `fail_next` are returned first, as API errors. `requests`
-    lists what was asked: ("readiness" | "plan", the text sent as the task).
+    `verdict` answers readiness checks, `draft` answers draft requests and
+    `plan` answers plan requests. Statuses in `fail_next` are returned
+    first, as API errors. `requests` lists what was asked:
+    ("readiness" | "draft" | "plan", the text sent as the task).
     """
 
-    def __init__(self, verdict=None, plan="**Approach**\n\nChange the lookup."):
+    def __init__(self, verdict=None, plan="**Approach**\n\nChange the lookup.", draft=None):
         self.verdict = verdict
         self.plan = plan
+        self.draft = drafted() if draft is None else draft
         self.fail_next = []
         self.refuse = False
         self.requests = []
@@ -234,7 +259,7 @@ class FakeClaude:
     def _handle(self, request):
         self.http.append(request)
         body = json.loads(request.content)
-        kind = "readiness" if "format" in body.get("output_config", {}) else "plan"
+        kind = _REQUEST_KINDS[body["system"]]
         self.requests.append((kind, body["messages"][0]["content"]))
         if self.fail_next:
             error = {"type": "error", "error": {"type": "api_error", "message": "simulated failure"}}
@@ -247,5 +272,5 @@ class FakeClaude:
         if self.refuse:
             details = {"type": "refusal", "category": "cyber", "explanation": "declined"}
             return httpx2.Response(200, json={**message, "content": [], "stop_reason": "refusal", "stop_details": details})
-        text = json.dumps(self.verdict) if kind == "readiness" else self.plan
+        text = {"readiness": json.dumps(self.verdict), "draft": json.dumps(self.draft), "plan": self.plan}[kind]
         return httpx2.Response(200, json={**message, "content": [{"type": "text", "text": text}]})

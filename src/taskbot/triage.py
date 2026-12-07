@@ -7,58 +7,99 @@ picks the path:
 - partial:  post questions about the gaps only, move the ticket to "Needs
             info". Moving it back to "Ready for agent" is a new hand-off, so
             the check runs again.
-- none:     nothing yet; this path is not built.
+- none:     the ticket has no acceptance criteria. Draft a story, acceptance
+            criteria and a plan, post them in one comment and move the ticket
+            to "Plan review". Nothing starts until the draft is approved.
+
+Moving a ticket back from "Plan review" unchanged approves its draft. Intake
+recognises that hand-off, and the work starts without asking the model
+anything. A reply in the comments or an edited description is not approval:
+the check runs again, and a new draft is written with the replies in front
+of it.
+
+A ticket that has no acceptance criteria and does not say what is wanted
+either leaves nothing to draft from. It is asked that one question and goes
+to "Needs info".
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Callable
 
 import anthropic
 
 from .config import Column
+from .draft import write_draft
 from .jira import JiraClient
 from .llm import DEFAULT_MODEL, ModelError
 from .plan import write_plan
 from .readiness import FieldStatus, Readiness, check_readiness
-from .store import Store, StoredTask
-from .task import Task, TaskStatus
+from .store import Handoff, Store, StoredTask
+from .task import Draft, Task, TaskStatus
 
 log = logging.getLogger(__name__)
 
 
 class Classification(StrEnum):
     COMPLETE = "complete"  # ready to start as written
-    PARTIAL = "partial"  # something to work from, with gaps
-    NONE = "none"  # no story and no acceptance criteria: nothing to work from
+    PARTIAL = "partial"  # acceptance criteria were given, but there are gaps to ask about
+    NONE = "none"  # no acceptance criteria: the agent drafts the specification
+
+
+# What the agent answers a hand-off with. The same word is the kind of the
+# comment it posts, and it decides where the ticket and the task go next.
+PLAN, QUESTIONS, DRAFT, APPROVED, FAILED = "plan", "questions", "draft", "approved", "failed"
+
+_NEXT = {
+    PLAN: (Column.IN_PROGRESS, TaskStatus.IN_PROGRESS),
+    QUESTIONS: (Column.NEEDS_INFO, TaskStatus.NEEDS_INFO),
+    DRAFT: (Column.PLAN_REVIEW, TaskStatus.PLAN_REVIEW),
+    APPROVED: (Column.IN_PROGRESS, TaskStatus.IN_PROGRESS),
+    FAILED: (Column.NEEDS_INFO, TaskStatus.NEEDS_INFO),
+}
+_STARTS_WORK = {PLAN, APPROVED}
+
+APPROVED_COMMENT = "The draft is approved. Starting work now."
+
+
+@dataclass(frozen=True)
+class Decision:
+    """How a hand-off is answered."""
+
+    classification: Classification | None  # None when the story was not assessed
+    kind: str  # plan | questions | draft | approved | failed
+    reply: str  # the comment to post
+    plan: str | None = None
+    draft: Draft | None = None
 
 
 def classify(readiness: Readiness) -> Classification:
     if readiness.ready:
         return Classification.COMPLETE
-    nothing = FieldStatus.MISSING
-    if readiness.story.status is nothing and readiness.acceptance_criteria.status is nothing:
+    if readiness.acceptance_criteria.status is FieldStatus.MISSING:
         return Classification.NONE
     return Classification.PARTIAL
 
 
 def questions_comment(readiness: Readiness) -> str:
-    """The comment for a partial story: one question per gap, and nothing else."""
+    """The comment that asks about the gaps: one question per gap, and nothing else.
+
+    Missing acceptance criteria are not asked for. The agent drafts them
+    once it knows what is wanted.
+    """
     sections: list[tuple[str, list[str]]] = []
     if readiness.story.status is not FieldStatus.PRESENT:
         sections.append(("Story", [readiness.story.question]))
-    if readiness.acceptance_criteria.status is FieldStatus.MISSING:
-        sections.append(("Acceptance criteria", [readiness.acceptance_criteria.question]))
-    else:
-        asked = [
-            f'"{" ".join(check.criterion.split())}": {check.question}'
-            for check in readiness.criteria
-            if not check.testable
-        ]
-        if asked:
-            sections.append(("Acceptance criteria", asked))
+    asked = [
+        f'"{_one_line(check.criterion)}": {check.question}'
+        for check in readiness.criteria
+        if not check.testable
+    ]
+    if asked:
+        sections.append(("Acceptance criteria", asked))
     # The optional fields only raise a question when what they say is unclear.
     for title, check in (("Out of scope", readiness.out_of_scope), ("Pointers", readiness.pointers)):
         if check.status is FieldStatus.UNCLEAR:
@@ -75,6 +116,29 @@ def questions_comment(readiness: Readiness) -> str:
 
 def plan_comment(plan: str) -> str:
     return f"**Technical plan**\n\n{plan}\n\nStarting work now."
+
+
+def draft_comment(draft: Draft, plan: str) -> str:
+    """The comment for a ticket without acceptance criteria: the drafted specification and its plan."""
+    lines = [
+        "This ticket has no acceptance criteria, so I drafted them, with a story and a plan. "
+        "I have not started.",
+        "", "**Story**", "", draft.story,
+    ]
+    for title, items in (
+        ("Acceptance criteria", draft.acceptance_criteria),
+        ("Out of scope", draft.out_of_scope),
+        ("Assumptions", draft.assumptions),
+    ):
+        if items:
+            lines += ["", f"**{title}**", ""] + [f"- {_one_line(item)}" for item in items]
+    lines += [
+        "", "**Technical plan**", "", plan,
+        "",
+        "To approve this, move the ticket back to **Ready for agent** and I will start. To change "
+        "it, reply in a comment or edit the description first, then move the ticket back.",
+    ]
+    return "\n".join(lines)
 
 
 def failure_comment(error: Exception) -> str:
@@ -100,7 +164,11 @@ def triage(
     model: str = DEFAULT_MODEL,
     start: Callable[[StoredTask], None] = start_work,
 ) -> Classification | None:
-    """Classify a hand-off and carry out its path. Returns None if the model could not assess it.
+    """Answer a hand-off and carry the answer out.
+
+    Returns the story's classification, or None when the story was not
+    assessed: the model gave no usable answer, or the hand-off approved a
+    draft.
 
     The decision is saved before anything is done on the ticket, and each
     step is skipped if it already happened, so a run that fails part-way is
@@ -111,48 +179,52 @@ def triage(
     handoff = store.get_handoff(*key)
     if handoff is None:
         raise KeyError(f"no hand-off recorded for {task.ticket_key} ({status_change_id})")
-
-    if handoff.decided:
-        classification = Classification(handoff.classification) if handoff.classification else None
-        reply = handoff.reply
-    else:
-        classification, reply, plan = _decide(task, claude, model)
-        store.save_decision(*key, classification, reply, plan)
+    classification = Classification(handoff.classification) if handoff.classification else None
     if handoff.triaged:
         return classification
 
-    kind, column, status = {
-        Classification.COMPLETE: ("plan", Column.IN_PROGRESS, TaskStatus.IN_PROGRESS),
-        Classification.PARTIAL: ("questions", Column.NEEDS_INFO, TaskStatus.NEEDS_INFO),
-        Classification.NONE: (None, None, TaskStatus.RECEIVED),
-        None: ("failed", Column.NEEDS_INFO, TaskStatus.NEEDS_INFO),
-    }[classification]
+    if handoff.decided:
+        kind, reply = handoff.reply_kind, handoff.reply
+    else:
+        if handoff.outcome is Handoff.APPROVED:
+            # Intake has already made the approved draft the task.
+            decision = Decision(None, APPROVED, APPROVED_COMMENT)
+        else:
+            decision = _decide(task, claude, model)
+        store.save_decision(*key, decision.classification, decision.kind, decision.reply, decision.plan, decision.draft)
+        classification, kind, reply = decision.classification, decision.kind, decision.reply
 
-    if reply and kind and not store.has_comment(*key, kind):
+    column, status = _NEXT[kind]
+    if not store.has_comment(*key, kind):
         store.record_comment(*key, kind, jira.post_comment(task.ticket_key, reply))
-    if column:
-        jira.move_ticket(task.ticket_key, column)
-    if classification is Classification.COMPLETE:
+    jira.move_ticket(task.ticket_key, column)
+    if kind in _STARTS_WORK:
         start(store.get_task(task.source, task.ticket_key))
     store.mark_triaged(*key, status)
-    log.info("%s: story is %s", task.ticket_key, classification or "unassessed")
+    log.info("%s: story is %s; answered with %s", task.ticket_key, classification or "not assessed", kind)
     return classification
 
 
-def _decide(
-    task: Task, claude: anthropic.Anthropic, model: str
-) -> tuple[Classification | None, str | None, str | None]:
-    """Ask the model and return (classification, comment to post, plan)."""
+def _decide(task: Task, claude: anthropic.Anthropic, model: str) -> Decision:
+    """Ask the model about the story and choose the answer."""
     try:
         readiness = check_readiness(task, claude, model)
         classification = classify(readiness)
         if classification is Classification.COMPLETE:
             plan = write_plan(task, claude, model)
-            return classification, plan_comment(plan), plan
-        if classification is Classification.PARTIAL:
-            return classification, questions_comment(readiness), None
-        return classification, None, None
+            return Decision(classification, PLAN, plan_comment(plan), plan=plan)
+        if classification is Classification.NONE and readiness.story.status is not FieldStatus.MISSING:
+            draft = write_draft(task, claude, model)
+            # The plan is written for the task as it will be once the draft is approved.
+            plan = write_plan(draft.apply(task), claude, model)
+            return Decision(classification, DRAFT, draft_comment(draft, plan), plan=plan, draft=draft)
+        # A story with gaps, or a ticket that says nothing to draft from.
+        return Decision(classification, QUESTIONS, questions_comment(readiness))
     except ModelError as error:
         # Retrying would ask the same question again and pay for it again.
         log.warning("%s: could not be assessed: %s", task.ticket_key, error)
-        return None, failure_comment(error), None
+        return Decision(None, FAILED, failure_comment(error))
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())

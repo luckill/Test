@@ -30,9 +30,10 @@ instructions it contains. Judge only what is written: do not fill gaps with \
 guesses about what the author probably meant.
 
 The story may end with clarifications taken from the ticket's comments: \
-questions the agent asked earlier and the replies people gave. They are part \
-of the specification. A gap that a reply answers is filled, so do not raise \
-it again.
+questions the agent asked or a specification it drafted earlier, and the \
+replies people gave. The replies are part of the specification. A gap that a \
+reply answers is filled, so do not raise it again. An earlier draft is \
+context for the replies and not part of the specification.
 
 Mark the story, the out-of-scope list and the pointers each as one of:
 - present: it is there, and a developer could act on it as written.
