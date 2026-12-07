@@ -4,12 +4,12 @@ from functools import partial
 
 import pytest
 
-from helpers import FakeClaude, FakeJira, doc, field, heading, make_config, para, verdict
+from helpers import STORY_DOC, FakeClaude, FakeJira, bullets, doc, drafted, field, heading, make_config, para, verdict
 from taskbot.intake import Outcome, poll
 from taskbot.readiness import CriterionCheck, FieldCheck, FieldStatus, Readiness
-from taskbot.store import Store
-from taskbot.task import TaskStatus
-from taskbot.triage import Classification, classify, questions_comment, triage
+from taskbot.store import Handoff, Store
+from taskbot.task import Draft, TaskStatus
+from taskbot.triage import APPROVED_COMMENT, Classification, classify, questions_comment, triage
 
 PRESENT, MISSING, UNCLEAR = FieldStatus.PRESENT, FieldStatus.MISSING, FieldStatus.UNCLEAR
 PLAN = "**Approach**\n\nUse the payment's currency when issuing the refund.\n\n**Steps**\n\n1. Read the currency from the payment."
@@ -42,6 +42,17 @@ class World:
 
     def task(self, key="PAY-1"):
         return self.store.get_task("jira", key)
+
+    def handoff(self, key="PAY-1"):
+        """The record of the ticket's latest move into "Ready for agent"."""
+        moves = [
+            history["id"] for history in self.site.issues[key]["histories"]
+            if any(item.get("toString") == "Ready for agent" for item in history["items"])
+        ]
+        return self.store.get_handoff("jira", key, moves[-1])
+
+    def drafts(self, key="PAY-1"):
+        return [text for text in self.site.comment_texts(key) if text.startswith(DRAFT_OPENING)]
 
     def fail_jira_once(self, method, path_end, skip=0):
         """Make one matching Jira request fail, after letting `skip` of them through."""
@@ -81,10 +92,11 @@ def readiness(story=PRESENT, criteria=PRESENT, out_of_scope=MISSING, pointers=MI
     (readiness(), Classification.COMPLETE),
     (readiness(out_of_scope=PRESENT, pointers=PRESENT), Classification.COMPLETE),
     (readiness(criteria=UNCLEAR), Classification.PARTIAL),
-    (readiness(criteria=MISSING), Classification.PARTIAL),
     (readiness(story=UNCLEAR), Classification.PARTIAL),
     (readiness(story=MISSING), Classification.PARTIAL),  # criteria alone are something to work from
     (readiness(pointers=UNCLEAR), Classification.PARTIAL),
+    (readiness(criteria=MISSING), Classification.NONE),  # a clear story is not enough to start from
+    (readiness(story=UNCLEAR, criteria=MISSING), Classification.NONE),
     (readiness(story=MISSING, criteria=MISSING), Classification.NONE),
     (readiness(story=MISSING, criteria=MISSING, pointers=PRESENT), Classification.NONE),
 ])
@@ -108,10 +120,9 @@ def test_questions_cover_the_gaps_and_nothing_else():
         "\n**Pointers**\n\n"
         "- Which file is 'the usual one'?"
     )
-    no_criteria = questions_comment(readiness(story=UNCLEAR, criteria=MISSING))
-    assert "**Story**\n\n- What should change?" in no_criteria
-    assert "**Acceptance criteria**\n\n- What must be true for this to be done?" in no_criteria
-    assert "Out of scope" not in no_criteria and "Pointers" not in no_criteria
+    nothing_given = questions_comment(readiness(story=MISSING, criteria=MISSING))
+    assert nothing_given.endswith("**Ready for agent**.\n\n**Story**\n\n- What should change?")
+    assert "Acceptance criteria" not in nothing_given  # the agent drafts those itself
 
 
 # -- the complete path ------------------------------------------------------
@@ -207,22 +218,232 @@ def test_an_edited_description_is_checked_without_reading_comments(world):
     assert "Clarifications" not in second_check  # nobody replied in the comments
 
 
-# -- no story, and a model that gives no answer -----------------------------
+# -- no acceptance criteria: the agent drafts and waits for approval ---------
 
-def test_ticket_with_no_story_is_classified_and_left_alone(world):
+DRAFT_OPENING = "This ticket has no acceptance criteria, so I drafted them"
+DRAFT = Draft(**drafted())
+APPROVED_STORY = (
+    "As a customer, I want a refund in the currency I paid in, so that I get back what I paid.\n\n"
+    "## Assumptions\n\n- Refunds are issued for the full amount."
+)
+
+
+def hand_over_without_criteria(world, summary="Refund in the currency of the payment", description=None):
+    """PAY-2 has a title and no acceptance criteria; the agent drafts for it."""
+    world.site.add_issue("PAY-2", summary=summary, description=description)
+    world.claude.verdict = verdict([], story=field("unclear", "Which refunds are meant?"))
+    world.claude.plan = PLAN
+    return world.hand_over("PAY-2")
+
+
+def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
+    assert hand_over_without_criteria(world) == [("PAY-2", Outcome.CREATED)]
+
+    received, draft = world.site.comment_texts("PAY-2")
+    assert received == "Task received"
+    assert draft == (
+        "This ticket has no acceptance criteria, so I drafted them, with a story and a plan. "
+        "I have not started.\n"
+        "\n**Story**\n\n"
+        "As a customer, I want a refund in the currency I paid in, so that I get back what I paid.\n"
+        "\n**Acceptance criteria**\n\n"
+        "- A refund of a EUR payment is issued in EUR.\n"
+        "- A refund never changes the payment's currency.\n"
+        "\n**Out of scope**\n\n- Partial refunds.\n"
+        "\n**Assumptions**\n\n- Refunds are issued for the full amount.\n"
+        f"\n**Technical plan**\n\n{PLAN}\n\n"
+        "To approve this, move the ticket back to **Ready for agent** and I will start. To change "
+        "it, reply in a comment or edit the description first, then move the ticket back."
+    )
+    assert world.status("PAY-2") == "Plan review"
+    stored = world.task("PAY-2")
+    assert stored.status is TaskStatus.PLAN_REVIEW
+    assert (stored.draft, stored.plan) == (DRAFT, PLAN)
+    assert stored.task.acceptance_criteria == []  # the task is the ticket's own until the draft is approved
+    assert world.started == []
+    assert (world.handoff("PAY-2").classification, world.handoff("PAY-2").reply_kind) == ("none", "draft")
+
+    assert world.claude.kinds == ["readiness", "draft", "plan"]
+    _, draft_request = world.claude.requests[1]
+    assert draft_request.startswith("Task type: bug\n\n<story>\nRefund in the currency of the payment\n</story>")
+    _, plan_request = world.claude.requests[2]  # the plan is written for the task as drafted
+    assert f"<story>\n{APPROVED_STORY}\n</story>" in plan_request
+    assert "<acceptance_criteria>\n1. A refund of a EUR payment is issued in EUR.\n2. A refund never" in plan_request
+    assert "<out_of_scope>\n- Partial refunds.\n</out_of_scope>" in plan_request
+
+    assert world.poll() == []  # the ticket has left the column
+    assert world.claude.kinds == ["readiness", "draft", "plan"]
+
+
+def test_a_clear_story_without_criteria_gets_a_draft_too(world):
+    world.site.add_issue("PAY-2", description=doc(heading(2, "Story"), para("Refunds use the wrong currency.")))
+    world.claude.verdict = verdict([], story=field())  # the story is present
+    world.hand_over("PAY-2")
+    assert world.status("PAY-2") == "Plan review"
+    assert world.claude.kinds == ["readiness", "draft", "plan"]
+
+
+def test_moving_the_ticket_back_unchanged_approves_the_draft_without_asking_the_model(world):
+    hand_over_without_criteria(world)
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.APPROVED)]
+
+    assert world.claude.kinds == ["readiness", "draft", "plan"]  # nothing new was asked
+    assert world.site.comment_texts("PAY-2")[2:] == [APPROVED_COMMENT]
+    assert world.status("PAY-2") == "In progress"
+    stored = world.task("PAY-2")
+    assert stored.status is TaskStatus.IN_PROGRESS
+    assert stored.task.story == APPROVED_STORY
+    assert stored.task.acceptance_criteria == DRAFT.acceptance_criteria
+    assert stored.task.out_of_scope == DRAFT.out_of_scope
+    assert (stored.draft, stored.plan) == (None, PLAN)
+    assert world.started == ["PAY-2"]
+    handoff = world.handoff("PAY-2")
+    assert (handoff.outcome, handoff.classification, handoff.reply_kind) == (Handoff.APPROVED, None, "approved")
+
+    assert world.poll() == []
+    assert world.started == ["PAY-2"]
+
+
+def test_a_reply_to_the_draft_gets_a_new_draft_and_does_not_start(world):
+    hand_over_without_criteria(world)
+    world.site.add_comment("PAY-2", "Partial refunds must work too.", author="Dana")
+    world.claude.draft = drafted(
+        criteria=["A refund of a EUR payment is issued in EUR.", "A partial refund is issued in the payment's currency."],
+        out_of_scope=[],
+    )
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.REENTERED)]
+
+    assert world.claude.kinds == ["readiness", "draft", "plan"] * 2
+    for _, request in world.claude.requests[3:5]:  # the check and the new draft both see the thread
+        assert "## Clarifications from the ticket's comments" in request
+        assert f"**The agent drafted:**\n\n{DRAFT_OPENING}" in request
+        assert "**Dana replied:**\n\nPartial refunds must work too." in request
+    assert world.status("PAY-2") == "Plan review"
+    assert world.started == []
+    first, second = world.drafts("PAY-2")
+    assert "- A partial refund is issued in the payment's currency." in second
+    assert "**Out of scope**" not in second  # an empty section is left out
+    assert APPROVED_COMMENT not in world.site.comment_texts("PAY-2")
+    assert world.task("PAY-2").draft.acceptance_criteria[1] == "A partial refund is issued in the payment's currency."
+
+    # Moved back with nothing more said, the second draft is the one approved.
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.APPROVED)]
+    assert world.claude.kinds == ["readiness", "draft", "plan"] * 2
+    assert world.task("PAY-2").task.acceptance_criteria == [
+        "A refund of a EUR payment is issued in EUR.",
+        "A partial refund is issued in the payment's currency.",
+    ]
+    assert world.task("PAY-2").task.out_of_scope == []
+    assert world.started == ["PAY-2"]
+
+
+def test_an_edited_description_is_checked_as_written_and_the_draft_is_dropped(world):
+    hand_over_without_criteria(world)
+    world.site.edit("PAY-2", description=STORY_DOC)  # the author wrote the story after all
+    world.claude.verdict = verdict([True, True])
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.REENTERED)]
+
+    assert world.claude.kinds == ["readiness", "draft", "plan", "readiness", "plan"]
+    assert world.status("PAY-2") == "In progress"
+    stored = world.task("PAY-2")
+    assert stored.draft is None
+    assert stored.task.acceptance_criteria == ["Refund uses the payment currency.", "A test covers it."]
+    assert world.site.comment_texts("PAY-2")[-1].startswith("**Technical plan**")
+    assert APPROVED_COMMENT not in world.site.comment_texts("PAY-2")
+    assert world.started == ["PAY-2"]
+
+
+def test_a_draft_cannot_be_approved_after_the_agent_has_answered_something_else(world):
+    hand_over_without_criteria(world)
+    world.site.edit("PAY-2", description=doc(heading(2, "Acceptance criteria"), bullets("Handles errors well")))
+    world.claude.verdict = verdict([ERRORS_QUESTION])
+    world.hand_over("PAY-2")
+    assert world.status("PAY-2") == "Needs info"
+    assert world.task("PAY-2").draft is None
+
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.REENTERED)]  # unchanged, but there is no draft to approve
+    assert world.status("PAY-2") == "Needs info"
+    assert world.started == []
+
+
+def test_a_ticket_that_says_nothing_is_asked_what_is_wanted_and_then_drafted_from_the_reply(world):
     world.site.add_issue("PAY-2", description=None, summary="Do the thing")
     world.claude.verdict = verdict([], story=field("missing", "What should change?"))
-    world.site.move("PAY-2", "Ready for agent")
-    assert world.poll() == [("PAY-2", Outcome.CREATED)]
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.CREATED)]
 
-    assert world.site.comment_texts("PAY-2") == ["Task received"]
+    received, asked = world.site.comment_texts("PAY-2")
+    assert asked == (
+        "I can't start on this yet. Please answer the questions below, in a comment or by "
+        "editing the description, then move the ticket back to **Ready for agent**.\n"
+        "\n**Story**\n\n- What should change?"
+    )
+    assert world.status("PAY-2") == "Needs info"
+    assert world.task("PAY-2").status is TaskStatus.NEEDS_INFO
+    assert (world.handoff("PAY-2").classification, world.handoff("PAY-2").reply_kind) == ("none", "questions")
+    assert world.claude.kinds == ["readiness"]  # nothing to draft from, so no draft was asked for
+
+    world.site.add_comment("PAY-2", "Refunds must use the currency of the payment.", author="Dana")
+    world.claude.verdict = verdict([], story=field())
+    world.hand_over("PAY-2")
+    assert world.claude.kinds == ["readiness", "readiness", "draft", "plan"]
+    _, draft_request = world.claude.requests[2]
+    assert "**Dana replied:**\n\nRefunds must use the currency of the payment." in draft_request
+    assert world.status("PAY-2") == "Plan review"
+
+    # The replies are part of the task the draft was written from, so it can still be approved.
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.APPROVED)]
+    assert world.started == ["PAY-2"]
+
+
+def test_a_draft_the_model_cannot_write_is_reported_and_leaves_nothing_to_approve(world):
+    world.claude.draft = drafted(criteria=[" "])
+    hand_over_without_criteria(world)
+
+    failure = world.site.comment_texts("PAY-2")[-1]
+    assert failure.startswith("I could not assess this ticket automatically, so I have not started.")
+    assert "the model's draft has no story or no acceptance criteria" in failure
+    assert world.status("PAY-2") == "Needs info"
+    assert world.task("PAY-2").draft is None
+    assert world.claude.kinds == ["readiness", "draft"]
+
+    assert world.hand_over("PAY-2") == [("PAY-2", Outcome.REENTERED)]  # a retry, not an approval
+
+
+@pytest.mark.parametrize("path_end, skip", [
+    ("/comment", 1),      # "Task received" goes through; posting the draft fails
+    ("/transitions", 0),  # the draft is posted; moving the ticket fails
+])
+def test_a_jira_failure_while_drafting_is_finished_later_without_asking_or_posting_twice(world, path_end, skip):
+    world.fail_jira_once("POST", path_end, skip=skip)
+    assert hand_over_without_criteria(world) == []  # the failure is logged
     assert world.status("PAY-2") == "Ready for agent"
-    assert world.task("PAY-2").status is TaskStatus.RECEIVED
-    assert world.store.get_handoff("jira", "PAY-2", world.jira.get_ticket("PAY-2").status_change_id).classification == "none"
+    assert world.claude.kinds == ["readiness", "draft", "plan"]
 
     assert world.poll() == [("PAY-2", Outcome.DUPLICATE)]
-    assert world.claude.kinds == ["readiness"]  # not asked again while it sits there
+    assert world.claude.kinds == ["readiness", "draft", "plan"]  # the saved draft is reused
+    assert world.status("PAY-2") == "Plan review"
+    assert world.task("PAY-2").status is TaskStatus.PLAN_REVIEW
+    assert len(world.drafts("PAY-2")) == 1
+    assert world.started == []
 
+
+@pytest.mark.parametrize("path_end", ["/comment", "/transitions"])
+def test_a_jira_failure_during_approval_is_finished_later_and_starts_once(world, path_end):
+    hand_over_without_criteria(world)
+    world.fail_jira_once("POST", path_end)
+    assert world.hand_over("PAY-2") == []  # the failure is logged
+    assert world.status("PAY-2") == "Ready for agent"
+    assert world.started == []
+
+    assert world.poll() == [("PAY-2", Outcome.DUPLICATE)]
+    assert world.claude.kinds == ["readiness", "draft", "plan"]
+    assert world.status("PAY-2") == "In progress"
+    assert world.site.comment_texts("PAY-2").count(APPROVED_COMMENT) == 1
+    assert world.task("PAY-2").task.acceptance_criteria == DRAFT.acceptance_criteria
+    assert world.started == ["PAY-2"]
+
+
+# -- a model that gives no answer ---------------------------------------------
 
 def test_a_refusal_is_reported_on_the_ticket_once_and_not_retried(world):
     world.claude.refuse = True

@@ -5,8 +5,9 @@ each one is ready to start.
 
 When a ticket is dragged to **Ready for agent**, the service stores one task
 record for it and comments "Task received". It then reads the story: a complete
-story gets a technical plan and moves to "In progress", and a story with gaps
-gets questions and moves to "Needs info".
+story gets a technical plan and moves to "In progress", a story with gaps gets
+questions and moves to "Needs info", and a ticket with no acceptance criteria
+gets a drafted story and plan and waits in "Plan review" for approval.
 
 ## How it works
 
@@ -131,20 +132,41 @@ It needs a Claude API key in `ANTHROPIC_API_KEY`.
    well" fails. Every gap comes with a question for the ticket's author.
 2. **Classification.** The story is `complete` when the story and the
    acceptance criteria are present, every criterion is testable and neither
-   optional field is unclear. It is `none` when there is no story and there are
-   no acceptance criteria. Anything in between is `partial`.
+   optional field is unclear. It is `none` when the ticket has no acceptance
+   criteria at all, however clear its story is. Anything in between is
+   `partial`.
 3. **Path.**
 
 | Story | What the service does |
 | --- | --- |
 | Complete | Writes a technical plan (`taskbot/plan.py`), posts it as a comment, moves the ticket to "In progress" and starts work. |
 | Partial | Posts one question per gap and nothing else, and moves the ticket to "Needs info". |
-| None | Records the classification and leaves the ticket where it is. This path is not built yet. |
+| None | Drafts a story, acceptance criteria, an out-of-scope list and its assumptions (`taskbot/draft.py`), writes a plan for that draft, posts both in one comment and moves the ticket to "Plan review". Nothing starts until the draft is approved. |
 
 Moving a ticket back to "Ready for agent" is a new hand-off, so the check
 runs again. Replies written in the ticket's comments after the agent's
 questions are added to the story, so answering in a comment works as well as
 editing the description.
+
+### Approving a draft
+
+A ticket in "Plan review" is waiting for you. What happens next depends on
+what you did before moving it back to "Ready for agent":
+
+| You | What the service does |
+| --- | --- |
+| Changed nothing | Takes that as approval. The draft becomes the task's story, acceptance criteria and out-of-scope list, the ticket moves to "In progress" and work starts. The model is not asked anything. |
+| Replied in a comment | Runs the check again with your reply, writes a new draft and returns the ticket to "Plan review". |
+| Edited the description | Runs the check on what you wrote, like any hand-off. The draft is dropped. |
+
+Any comment written after the draft counts as a reply, including one that
+only says the draft looks good. To approve, move the ticket without
+commenting.
+
+A ticket with no acceptance criteria that does not say what is wanted either,
+such as one whose only text is the title "Do the thing", leaves nothing to
+draft from. It is asked what should change and moves to "Needs info". The
+draft is written once that is answered.
 
 If the model gives no usable answer, the service says so on the ticket, moves
 it to "Needs info" and does not retry on its own. A failed call to Jira or to
@@ -175,7 +197,11 @@ store.set_status("jira", "PAY-123", TaskStatus.NEEDS_INFO)
 
 `jira` is a `taskbot.jira.JiraClient` and `store` a `taskbot.store.Store`.
 `handle_ticket` in `taskbot/intake.py` returns `created`, `reentered`,
-`duplicate` or `skipped`.
+`approved`, `duplicate` or `skipped`.
+
+Each hand-off records how it was answered: the `handoffs` table holds the
+story's `classification` and the `reply_kind` (`plan`, `questions`, `draft`,
+`approved` or `failed`), which is the path the ticket took.
 
 ## Tests
 

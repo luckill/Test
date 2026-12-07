@@ -1,7 +1,14 @@
+import sqlite3
+
 import pytest
 
 from taskbot.store import Handoff, Store
-from taskbot.task import Task, TaskStatus, TaskType
+from taskbot.task import Draft, Task, TaskStatus, TaskType
+
+DRAFT = Draft(
+    story="As a customer, I want it fixed.", acceptance_criteria=["It works for EUR."],
+    out_of_scope=["USD"], assumptions=["Full refunds only."],
+)
 
 
 def make_task(**changes):
@@ -72,10 +79,12 @@ def test_triage_decision_is_saved_and_closed(store):
     store.record_handoff(make_task(), "101")
     handoff = store.get_handoff("jira", "PAY-1", "101")
     assert (handoff.decided, handoff.triaged, handoff.classification, handoff.reply) == (False, False, None, None)
+    assert (handoff.outcome, handoff.reply_kind) == (Handoff.CREATED, None)
 
-    store.save_decision("jira", "PAY-1", "101", "complete", "**Technical plan**", plan="Do it.")
+    store.save_decision("jira", "PAY-1", "101", "complete", "plan", "**Technical plan**", plan="Do it.")
     handoff = store.get_handoff("jira", "PAY-1", "101")
     assert (handoff.decided, handoff.triaged, handoff.classification) == (True, False, "complete")
+    assert (handoff.reply_kind, handoff.reply) == ("plan", "**Technical plan**")
     assert store.get_task("jira", "PAY-1").plan == "Do it."
 
     store.mark_triaged("jira", "PAY-1", "101", TaskStatus.IN_PROGRESS)
@@ -86,8 +95,72 @@ def test_triage_decision_is_saved_and_closed(store):
 
 def test_a_reply_without_a_classification_still_counts_as_decided(store):
     store.record_handoff(make_task(), "101")
-    store.save_decision("jira", "PAY-1", "101", None, "I could not assess this ticket.")
-    assert store.get_handoff("jira", "PAY-1", "101").decided
+    store.save_decision("jira", "PAY-1", "101", None, "failed", "I could not assess this ticket.")
+    handoff = store.get_handoff("jira", "PAY-1", "101")
+    assert handoff.decided and handoff.classification is None
+
+
+def test_a_draft_waits_with_the_task_until_another_decision_replaces_it(store):
+    store.record_handoff(make_task(acceptance_criteria=[]), "101")
+    assert store.get_task("jira", "PAY-1").draft is None
+    store.save_decision("jira", "PAY-1", "101", "none", "draft", "Here is a draft.", plan="Do it.", draft=DRAFT)
+    stored = store.get_task("jira", "PAY-1")
+    assert (stored.draft, stored.plan) == (DRAFT, "Do it.")
+    assert stored.task.acceptance_criteria == []  # the task itself is not touched
+
+    store.record_handoff(make_task(acceptance_criteria=["Now given."]), "102")
+    assert store.get_task("jira", "PAY-1").draft == DRAFT  # a new hand-off alone does not drop it
+    store.save_decision("jira", "PAY-1", "102", "partial", "questions", "Which currency?")
+    stored = store.get_task("jira", "PAY-1")
+    assert (stored.draft, stored.plan) == (None, "Do it.")
+
+
+def test_a_handoff_that_approves_the_draft_is_recorded_as_approved(store):
+    store.record_handoff(make_task(acceptance_criteria=[]), "101")
+    approved = DRAFT.apply(make_task(acceptance_criteria=[]))
+    assert store.record_handoff(approved, "102", approves_draft=True) is Handoff.APPROVED
+    assert store.get_handoff("jira", "PAY-1", "102").outcome is Handoff.APPROVED
+    assert store.is_acknowledged("jira", "PAY-1", "102")  # "Task received" is not posted again
+    assert store.get_task("jira", "PAY-1").task == approved
+    assert store.record_handoff(approved, "102", approves_draft=True) is Handoff.DUPLICATE
+
+
+def test_a_database_from_before_drafts_gains_the_new_columns_when_opened(tmp_path):
+    path = tmp_path / "tasks.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY, source TEXT NOT NULL, ticket_key TEXT NOT NULL, type TEXT NOT NULL,
+            story TEXT NOT NULL, acceptance_criteria TEXT NOT NULL, out_of_scope TEXT NOT NULL,
+            pointers TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, plan TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (source, ticket_key)
+        );
+        CREATE TABLE handoffs (
+            source TEXT NOT NULL, ticket_key TEXT NOT NULL, status_change_id TEXT NOT NULL,
+            outcome TEXT NOT NULL, received_at TEXT NOT NULL, acknowledged_at TEXT,
+            classification TEXT, reply TEXT, triaged_at TEXT,
+            PRIMARY KEY (source, ticket_key, status_change_id)
+        );
+        INSERT INTO tasks VALUES (1, 'jira', 'PAY-1', 'bug', 'Fix it.', '["Works"]', '[]', '[]',
+            'acme/payments', 'received', NULL, '2026-11-12T00:00:00+00:00', '2026-11-12T00:00:00+00:00');
+        INSERT INTO handoffs VALUES ('jira', 'PAY-1', '101', 'created', 't', 't', 'complete', 'A plan', NULL);
+        INSERT INTO handoffs VALUES ('jira', 'PAY-1', '102', 'reentered', 't', 't', 'partial', 'Questions', NULL);
+        INSERT INTO handoffs VALUES ('jira', 'PAY-1', '103', 'reentered', 't', 't', NULL, 'It failed', NULL);
+        INSERT INTO handoffs VALUES ('jira', 'PAY-1', '104', 'reentered', 't', 't', 'none', NULL, 't');
+    """)
+    old.commit()
+    old.close()
+
+    store = Store(path)
+    assert store.get_task("jira", "PAY-1").draft is None
+    # A reply saved by the earlier version still says what kind of reply it was.
+    kinds = [store.get_handoff("jira", "PAY-1", change).reply_kind for change in ("101", "102", "103", "104")]
+    assert kinds == ["plan", "questions", "failed", None]
+    store.save_decision("jira", "PAY-1", "104", "none", "draft", "Here is a draft.", draft=DRAFT)
+    assert store.get_task("jira", "PAY-1").draft == DRAFT
+    assert store.get_handoff("jira", "PAY-1", "104").reply_kind == "draft"
+    store.close()
+    Store(path).close()  # opening it a second time changes nothing
 
 
 def test_posted_comments_are_remembered_per_handoff(store):

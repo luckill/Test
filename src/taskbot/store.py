@@ -4,6 +4,8 @@
 ticket into "Ready for agent", which is what makes a repeat trigger for the
 same move a no-op, and records how that hand-off was triaged. `bot_comments`
 remembers which comments on a ticket the service posted itself.
+
+A database made by an earlier version gains the newer columns when it is opened.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 
-from .task import Task, TaskStatus, TaskType
+from .task import Draft, Task, TaskStatus, TaskType
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     repo                TEXT NOT NULL,
     status              TEXT NOT NULL,
     plan                TEXT,           -- the technical plan, once one is posted
+    draft               TEXT,           -- JSON: the drafted specification awaiting approval, if any
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     UNIQUE (source, ticket_key)
@@ -38,11 +41,12 @@ CREATE TABLE IF NOT EXISTS handoffs (
     source           TEXT NOT NULL,
     ticket_key       TEXT NOT NULL,
     status_change_id TEXT NOT NULL,
-    outcome          TEXT NOT NULL,  -- created | reentered
+    outcome          TEXT NOT NULL,  -- created | reentered | approved
     received_at      TEXT NOT NULL,
     acknowledged_at  TEXT,           -- when the ticket was told; NULL until then
-    classification   TEXT,           -- complete | partial | none; NULL until decided
-    reply            TEXT,           -- the comment to post in answer, if any
+    classification   TEXT,           -- complete | partial | none; NULL if the story was not assessed
+    reply            TEXT,           -- the comment to post in answer; NULL until decided
+    reply_kind       TEXT,           -- plan | questions | draft | approved | failed: what the reply is
     triaged_at       TEXT,           -- when the answer was carried out
     PRIMARY KEY (source, ticket_key, status_change_id)
 );
@@ -50,16 +54,23 @@ CREATE TABLE IF NOT EXISTS bot_comments (
     source           TEXT NOT NULL,
     ticket_key       TEXT NOT NULL,
     status_change_id TEXT NOT NULL,
-    kind             TEXT NOT NULL,  -- received | questions | plan | failed
+    kind             TEXT NOT NULL,  -- received, or the reply_kind of the hand-off
     comment_id       TEXT NOT NULL,
     PRIMARY KEY (source, ticket_key, status_change_id, kind)
 );
 """
 
+# Columns added after the first version, for databases that already exist.
+_ADDED_COLUMNS = (("tasks", "draft", "TEXT"), ("handoffs", "reply_kind", "TEXT"))
+
+# What a reply saved before `reply_kind` existed was, going by the classification.
+_EARLIER_REPLY_KINDS = {"complete": "plan", "partial": "questions", None: "failed"}
+
 
 class Handoff(StrEnum):
     CREATED = "created"  # first time the ticket was handed over: a new task
     REENTERED = "reentered"  # the ticket came back to the column: same task
+    APPROVED = "approved"  # it came back unchanged from "Plan review": the draft is now the task
     DUPLICATE = "duplicate"  # this move was already recorded
 
 
@@ -70,19 +81,22 @@ class StoredTask:
     created_at: str
     updated_at: str
     plan: str | None = None
+    draft: Draft | None = None  # the specification awaiting approval, if any
 
 
 @dataclass(frozen=True)
 class HandoffRecord:
+    outcome: Handoff
     acknowledged: bool
     classification: str | None
     reply: str | None
+    reply_kind: str | None
     triaged: bool
 
     @property
     def decided(self) -> bool:
-        """Whether triage has already chosen what to do with this hand-off."""
-        return self.classification is not None or self.reply is not None
+        """Whether triage has already chosen how to answer this hand-off."""
+        return self.reply_kind is not None
 
 
 class Store:
@@ -91,16 +105,21 @@ class Store:
         self._db = sqlite3.connect(str(path), isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
+        for table, column, kind in _ADDED_COLUMNS:
+            if column not in {row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")}:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def close(self) -> None:
         self._db.close()
 
     # -- hand-offs ---------------------------------------------------------
 
-    def record_handoff(self, task: Task, status_change_id: str) -> Handoff:
+    def record_handoff(self, task: Task, status_change_id: str, approves_draft: bool = False) -> Handoff:
         """Record that a ticket was handed over, creating or refreshing its task.
 
-        A repeat of a move already recorded changes nothing.
+        A repeat of a move already recorded changes nothing. `approves_draft`
+        marks a hand-off that approves the draft the task is waiting on; the
+        caller passes the task with that draft applied.
         """
         now = _now()
         key = (task.source, task.ticket_key)
@@ -118,7 +137,7 @@ class Store:
                 "SELECT 1 FROM tasks WHERE source = ? AND ticket_key = ?", key
             ).fetchone()
             if exists:
-                outcome = Handoff.REENTERED
+                outcome = Handoff.APPROVED if approves_draft else Handoff.REENTERED
                 self._db.execute(
                     "UPDATE tasks SET type = ?, story = ?, acceptance_criteria = ?, out_of_scope = ?,"
                     " pointers = ?, repo = ?, updated_at = ? WHERE source = ? AND ticket_key = ?",
@@ -150,10 +169,15 @@ class Store:
         ).fetchone()
         if row is None:
             return None
+        reply_kind = row["reply_kind"]
+        if reply_kind is None and row["reply"] is not None:
+            reply_kind = _EARLIER_REPLY_KINDS.get(row["classification"])
         return HandoffRecord(
+            outcome=Handoff(row["outcome"]),
             acknowledged=row["acknowledged_at"] is not None,
             classification=row["classification"],
             reply=row["reply"],
+            reply_kind=reply_kind,
             triaged=row["triaged_at"] is not None,
         )
 
@@ -174,21 +198,33 @@ class Store:
         ticket_key: str,
         status_change_id: str,
         classification: str | None,
-        reply: str | None,
+        reply_kind: str,
+        reply: str,
         plan: str | None = None,
+        draft: Draft | None = None,
     ) -> None:
-        """Remember what triage decided, so a retry acts on the same decision."""
+        """Remember what triage decided, so a retry acts on the same decision.
+
+        `draft` becomes the specification the task is waiting on. Any other
+        decision clears one saved earlier, so a draft can only be approved
+        while it is the agent's latest answer.
+        """
+        now = _now()
         self._db.execute("BEGIN IMMEDIATE")
         try:
             self._db.execute(
-                "UPDATE handoffs SET classification = ?, reply = ? WHERE source = ? AND ticket_key = ?"
-                " AND status_change_id = ?",
-                (classification, reply, source, ticket_key, status_change_id),
+                "UPDATE handoffs SET classification = ?, reply = ?, reply_kind = ? WHERE source = ?"
+                " AND ticket_key = ? AND status_change_id = ?",
+                (classification, reply, reply_kind, source, ticket_key, status_change_id),
+            )
+            self._db.execute(
+                "UPDATE tasks SET draft = ?, updated_at = ? WHERE source = ? AND ticket_key = ?",
+                (json.dumps(draft.to_dict()) if draft else None, now, source, ticket_key),
             )
             if plan is not None:
                 self._db.execute(
                     "UPDATE tasks SET plan = ?, updated_at = ? WHERE source = ? AND ticket_key = ?",
-                    (plan, _now(), source, ticket_key),
+                    (plan, now, source, ticket_key),
                 )
             self._db.execute("COMMIT")
         except BaseException:
@@ -271,6 +307,7 @@ def _stored(row: sqlite3.Row) -> StoredTask:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         plan=row["plan"],
+        draft=Draft(**json.loads(row["draft"])) if row["draft"] else None,
     )
 
 

@@ -7,11 +7,17 @@ import pytest
 from helpers import FakeJira, doc, make_config, para
 from taskbot.intake import Outcome, handle_ticket, poll
 from taskbot.store import Store
-from taskbot.task import TaskStatus, TaskType
+from taskbot.task import Draft, TaskStatus, TaskType
 
 ROOT = Path(__file__).parent.parent
 SCHEMA = jsonschema.Draft202012Validator(json.loads((ROOT / "schemas" / "task.schema.json").read_text()))
 RECEIVED = doc(para("Task received"))
+DRAFT = Draft(
+    story="As a customer, I want a refund in the currency I paid in.",
+    acceptance_criteria=["A refund of a EUR payment is issued in EUR."],
+    out_of_scope=["Partial refunds."],
+    assumptions=["Refunds are issued for the full amount."],
+)
 
 
 @pytest.fixture
@@ -133,6 +139,53 @@ def test_thin_ticket_is_still_recorded(world):
     SCHEMA.validate(task.to_dict())
 
 
+def draft_waiting_in_plan_review(site, jira, store, config):
+    """PAY-2 was handed over without criteria, got DRAFT and went to "Plan review"."""
+    site.add_issue("PAY-2", description=None, summary="Refund in the currency of the payment")
+    site.move("PAY-2", "Ready for agent")
+    handle_ticket("PAY-2", jira, store, config)
+    change = jira.get_ticket("PAY-2").status_change_id
+    store.save_decision("jira", "PAY-2", change, "none", "draft", "A draft.", draft=DRAFT)
+    store.mark_triaged("jira", "PAY-2", change, TaskStatus.PLAN_REVIEW)
+    site.move("PAY-2", "Plan review")
+
+
+def test_ticket_back_from_plan_review_unchanged_takes_its_draft(world):
+    site, jira, store, config = world
+    draft_waiting_in_plan_review(site, jira, store, config)
+    site.move("PAY-2", "Ready for agent")
+    assert handle_ticket("PAY-2", jira, store, config) is Outcome.APPROVED
+
+    task = store.get_task("jira", "PAY-2").task
+    assert task.story == (
+        "As a customer, I want a refund in the currency I paid in.\n\n"
+        "## Assumptions\n\n- Refunds are issued for the full amount."
+    )
+    assert task.acceptance_criteria == ["A refund of a EUR payment is issued in EUR."]
+    assert task.out_of_scope == ["Partial refunds."]
+    SCHEMA.validate(task.to_dict())
+    assert site.comments("PAY-2") == [RECEIVED]  # an approval is not announced as a new task
+    assert handle_ticket("PAY-2", jira, store, config) is Outcome.DUPLICATE
+
+
+def test_ticket_edited_in_plan_review_is_an_ordinary_handoff(world):
+    site, jira, store, config = world
+    draft_waiting_in_plan_review(site, jira, store, config)
+    site.edit("PAY-2", summary="Refund in USD, always")
+    site.move("PAY-2", "Ready for agent")
+    assert handle_ticket("PAY-2", jira, store, config) is Outcome.REENTERED
+    task = store.get_task("jira", "PAY-2").task
+    assert (task.story, task.acceptance_criteria) == ("Refund in USD, always", [])
+
+
+def test_a_draft_is_only_approved_from_plan_review(world):
+    site, jira, store, config = world
+    draft_waiting_in_plan_review(site, jira, store, config)
+    store.set_status("jira", "PAY-2", TaskStatus.NEEDS_INFO)  # the task moved on some other way
+    site.move("PAY-2", "Ready for agent")
+    assert handle_ticket("PAY-2", jira, store, config) is Outcome.REENTERED
+
+
 def test_schema_example_is_valid():
     SCHEMA.validate(json.loads((ROOT / "schemas" / "task.example.json").read_text()))
 
@@ -157,3 +210,25 @@ def test_clarifications_are_the_questions_and_the_replies_that_follow():
     )
     assert clarifications(thread[:3], mine) == ""  # asked, but nobody has replied
     assert clarifications(thread, {"2": "received"}) == ""  # the agent never asked
+
+
+def test_a_draft_joins_the_clarifications_once_someone_has_replied_to_it():
+    from taskbot.intake import clarifications
+    from taskbot.jira import Comment
+
+    thread = [
+        Comment("1", "Task Bot", "Task received"),
+        Comment("2", "Task Bot", "A first draft."),
+        Comment("3", "Dana", "Use EUR."),
+        Comment("4", "Task Bot", "A second draft."),
+    ]
+    mine = {"1": "received", "2": "draft", "4": "draft"}
+    assert clarifications(thread[:2], mine) == ""  # a draft nobody has replied to
+    replied = (
+        "## Clarifications from the ticket's comments\n\n"
+        "**The agent drafted:**\n\nA first draft.\n\n"
+        "**Dana replied:**\n\nUse EUR."
+    )
+    assert clarifications(thread[:3], mine) == replied
+    # The second draft has no reply yet, so the thread reads as it did when that draft was written.
+    assert clarifications(thread, mine) == replied

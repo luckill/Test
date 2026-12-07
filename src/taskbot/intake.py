@@ -10,7 +10,7 @@ from .config import Column, Config
 from .jira import Comment, JiraClient, Ticket
 from .store import Handoff, Store
 from .story import parse_story
-from .task import Task, TaskType
+from .task import Task, TaskStatus, TaskType
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ Triage = Callable[[Task, str], object]
 class Outcome(StrEnum):
     CREATED = "created"
     REENTERED = "reentered"
+    APPROVED = "approved"  # back from "Plan review" unchanged: the agent's draft is now the task
     DUPLICATE = "duplicate"
     SKIPPED = "skipped"  # not in "Ready for agent", or its project is not configured
 
@@ -57,25 +58,28 @@ def task_from_ticket(ticket: Ticket, config: Config, clarifications: str = "") -
 
 
 def clarifications(comments: Sequence[Comment], bot_comments: Mapping[str, str]) -> str:
-    """The agent's questions and the replies to them, as Markdown for the story.
+    """The agent's questions and drafts and the replies to them, as Markdown for the story.
 
-    The thread starts at the first comment in which the agent asked
-    questions. The agent's other comments are left out. Returns "" when
-    nobody has replied.
+    The thread starts at the first comment in which the agent asked questions
+    or posted a draft. The agent's other comments are left out. So is a draft
+    with no reply after it: it adds nothing the ticket's author said, and
+    leaving it out keeps a ticket that comes back untouched equal to the task
+    its draft was written from. Returns "" when nobody has replied.
     """
-    parts: list[str] = []
-    asked = replied = False
+    parts: list[tuple[str, str]] = []  # (kind, text); a reply has the kind ""
     for comment in comments:
         kind = bot_comments.get(comment.id)
         if kind == "questions":
-            asked = True
-            parts.append(f"**The agent asked:**\n\n{comment.body}")
-        elif asked and kind is None and comment.body.strip():
-            replied = True
-            parts.append(f"**{comment.author} replied:**\n\n{comment.body}")
-    if not replied:
+            parts.append((kind, f"**The agent asked:**\n\n{comment.body}"))
+        elif kind == "draft":
+            parts.append((kind, f"**The agent drafted:**\n\n{comment.body}"))
+        elif parts and kind is None and comment.body.strip():
+            parts.append(("", f"**{comment.author} replied:**\n\n{comment.body}"))
+    while parts and parts[-1][0] == "draft":
+        parts.pop()
+    if not any(kind == "" for kind, _ in parts):
         return ""
-    return "## Clarifications from the ticket's comments\n\n" + "\n\n".join(parts)
+    return "## Clarifications from the ticket's comments\n\n" + "\n\n".join(text for _, text in parts)
 
 
 def handle_ticket(
@@ -86,6 +90,11 @@ def handle_ticket(
     The trigger only names the ticket. Everything else is read from Jira
     here, so a stale or repeated trigger is harmless. With `triage`, a
     recorded task is passed on to it once per hand-off.
+
+    A ticket that comes back from "Plan review" exactly as it was when the
+    agent drafted its specification has had that draft approved: the draft
+    becomes the task. A reply or an edit in between makes it an ordinary
+    hand-off, and the draft is not used.
     """
     ticket = jira.get_ticket(key)
     ready = config.columns[Column.READY_FOR_AGENT]
@@ -99,11 +108,20 @@ def handle_ticket(
     if store.get_handoff(*handoff_key) is None:
         answers = ""
         bot_comments = store.bot_comments(SOURCE, ticket.key)
-        if "questions" in bot_comments.values():
-            # The agent asked something earlier, so the replies are part of the task.
+        if {"questions", "draft"} & set(bot_comments.values()):
+            # The agent asked or drafted something earlier, so the replies are part of the task.
             answers = clarifications(jira.get_comments(ticket.key), bot_comments)
         task = task_from_ticket(ticket, config, answers)
-        handoff = store.record_handoff(task, ticket.status_change_id)
+        waiting = store.get_task(SOURCE, ticket.key)
+        approved = (
+            waiting is not None
+            and waiting.draft is not None
+            and waiting.status is TaskStatus.PLAN_REVIEW
+            and task == waiting.task
+        )
+        if approved:
+            task = waiting.draft.apply(task)
+        handoff = store.record_handoff(task, ticket.status_change_id, approves_draft=approved)
         log.info("%s: task %s (%s, %s)", ticket.key, handoff, task.type, task.repo)
     else:
         handoff = Handoff.DUPLICATE
