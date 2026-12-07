@@ -27,16 +27,18 @@ def test_minimal_config_gets_defaults(tmp_path):
 
 
 def test_overrides_and_webhook(tmp_path):
+    # What counts as an absolute path differs between Windows and the rest, so use one from this machine.
+    database = tmp_path / "elsewhere" / "tasks.db"
     content = MINIMAL + (
         '[jira.issue_types]\nSpike = "chore"\n[jira.columns]\nready_for_agent = "Agent queue"\n'
-        '[database]\npath = "/var/lib/taskbot/tasks.db"\n[webhook]\nport = 9000\n'
+        f'[database]\npath = "{database.as_posix()}"\n[webhook]\nport = 9000\n'
         '[agent]\nmodel = "claude-haiku-5-5"\n'
     )
     config = load_config(write(tmp_path, content), {**ENV, "JIRA_WEBHOOK_SECRET": "s3cret"})
     assert config.task_type("spike") is TaskType.CHORE
     assert config.model == "claude-haiku-5-5"
     assert config.columns[Column.READY_FOR_AGENT] == "Agent queue"
-    assert str(config.database_path) == "/var/lib/taskbot/tasks.db"
+    assert config.database_path == database  # an absolute path is used as written
     assert (config.webhook.host, config.webhook.port, config.webhook.secret) == ("0.0.0.0", 9000, "s3cret")
 
 
