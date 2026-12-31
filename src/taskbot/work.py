@@ -5,19 +5,21 @@ have to pass before the agent starts and again after it, and they are run here
 rather than taken on the agent's word. When they fail, the agent is shown the
 output and tries again.
 
-Nothing leaves this computer: no push, no pull request, and nothing on the ticket.
+Nothing leaves this computer here: `taskbot/submit.py` pushes the result.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from .coder import CodingResult, write_code
 from .config import Config
@@ -27,6 +29,10 @@ from .store import Store, StoredTask
 from .task import TaskStatus
 
 log = logging.getLogger(__name__)
+
+TITLE_LIMIT = 100
+
+_PULL_REQUEST = re.compile(r"<pull_request>(.*?)</pull_request>", re.DOTALL)
 
 RETRIES = 2  # further tries after the first one fails the tests
 SETUP_TIMEOUT = 600
@@ -78,9 +84,36 @@ class Workspace:
             read_only=(self.git_dir, self.repo / ".git"), localhost=localhost,
         )
 
-    def git(self, *args: str) -> str:
+    def git(self, *args: str, extra_env: Mapping[str, str] | None = None) -> str:
         return _git(f"--git-dir={self.git_dir}", f"--work-tree={self.repo}", "-c", "core.hooksPath=/dev/null", *args,
-                    cwd=self.repo, own_settings=False)
+                    cwd=self.repo, own_settings=False, extra_env=extra_env)
+
+
+@dataclass(frozen=True)
+class Finished:
+    """What is known about finished work, kept in the ticket's folder until it is handed over."""
+
+    branch: str
+    base_branch: str
+    commit: str
+    title: str  # of the commit and the pull request
+    description: str  # for the pull request
+    summary: str  # for the ticket
+    test_command: str
+
+    def save(self, space: Workspace) -> None:
+        _finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, space: Workspace) -> Finished:
+        try:
+            return cls(**json.loads(_finished_file(space).read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            raise WorkError(f"there is no finished work in {space.root}. Run taskbot work first") from None
+
+
+def _finished_file(space: Workspace) -> Path:
+    return space.root / "finished.json"
 
 
 def work(
@@ -145,14 +178,21 @@ def work(
     else:
         raise WorkError(f"the tests still fail after {attempt} tries. The change is in {space.repo}\n\n{tests.output}")
 
-    title = task.task.story.strip().splitlines()[0]
-    space.git(*AUTHOR, "commit", "--quiet", "--no-gpg-sign", "-m", f"{ticket_key}: {title}")
+    title, description, summary = _closing_message(ticket_key, coded.summary)
+    space.git(*AUTHOR, "commit", "--quiet", "--no-gpg-sign", "-m", title)
+    finished = Finished(
+        branch=branch,
+        base_branch=space.git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/"),
+        commit=space.git("rev-parse", "HEAD"),
+        title=title, description=description, summary=summary, test_command=repo.test,
+    )
+    finished.save(space)
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
     return WorkResult(
         folder=space.repo,
         branch=branch,
-        commit=space.git("rev-parse", "--short", "HEAD"),
-        summary=coded.summary,
+        commit=finished.commit[:7],
+        summary=f"{title}\n\n{description}\n\n{summary}",
         diff_stat=space.git(*diff, "--stat", base, "HEAD"),
         diff=space.git(*diff, base, "HEAD"),
         tries=attempt,
@@ -161,11 +201,16 @@ def work(
 
 
 def _planned_task(ticket_key: str, store: Store) -> StoredTask:
+    task = find_task(ticket_key, store)
+    if task.status is not TaskStatus.IN_PROGRESS or not task.plan:
+        raise WorkError(f"{ticket_key} is {task.status}, not in_progress with a plan, so it is not ready to be worked on")
+    return task
+
+
+def find_task(ticket_key: str, store: Store) -> StoredTask:
     task = next((item for item in store.list_tasks() if item.task.ticket_key == ticket_key), None)
     if task is None:
         raise WorkError(f"no task is recorded for {ticket_key}. Move the ticket to Ready for agent first")
-    if task.status is not TaskStatus.IN_PROGRESS or not task.plan:
-        raise WorkError(f"{ticket_key} is {task.status}, not in_progress with a plan, so it is not ready to be worked on")
     return task
 
 
@@ -179,13 +224,25 @@ def _clone(space: Workspace, remote: str, branch: str) -> str:
     return space.git("rev-parse", "HEAD")
 
 
+def _closing_message(ticket_key: str, text: str) -> tuple[str, str, str]:
+    """Split the agent's closing message into a title, a description and the summary for the ticket."""
+    found = _PULL_REQUEST.search(text)
+    title, _, description = (found.group(1) if found else "").strip().partition("\n")
+    # Without the public part there is nothing safe to publish but the ticket's key.
+    title = " ".join(title.strip("# ").split())[:TITLE_LIMIT] or "Changes for this ticket"
+    summary = _PULL_REQUEST.sub("", text).strip()
+    return f"{ticket_key}: {title}", description.strip(), summary
+
+
 def _embeds_repository(space: Workspace) -> bool:
     changes = space.git("diff", "--cached", "--raw", "--ignore-submodules=none", "--no-renames", "HEAD").splitlines()
     return any(line.split()[1] == "160000" for line in changes)
 
 
-def _git(*args: str, cwd: Path, own_settings: bool = True) -> str:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+def _git(*args: str, cwd: Path, own_settings: bool = True, extra_env: Mapping[str, str] | None = None) -> str:
+    # Tracing would write out the sign-in.
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("GIT_TRACE", "GIT_CURL"))}
+    env |= {"GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
     if not own_settings:
         env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     done = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace")
@@ -210,5 +267,5 @@ def _first_prompt(task: StoredTask, test_command: str) -> str:
 def _retry_prompt(test_command: str, output: str) -> str:
     return (
         f"The tests fail with your change. This is the end of the output of `{test_command}`:\n\n"
-        f"<output>\n{output}\n</output>\n\nFix the change, then end with the full summary again."
+        f"<output>\n{output}\n</output>\n\nFix the change, then end with the full message in two parts again."
     )

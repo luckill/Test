@@ -12,6 +12,16 @@ from taskbot.task import Task, TaskStatus, TaskType
 from taskbot.work import WorkError, work
 
 
+CLOSING = """\
+<pull_request>
+Correct the answer
+
+`answer.txt` now holds 42.
+</pull_request>
+
+Done. The criterion about 42 is met."""
+
+
 @pytest.fixture(autouse=True)
 def plain_commands(monkeypatch):
     """Run commands without the sandbox, which has its own tests and only exists on macOS."""
@@ -62,7 +72,7 @@ class Coder:
     def __call__(self, prompt, sandbox, state, model, budget, timeout, session_id):
         self.calls.append((prompt, budget, session_id))
         result = self.steps.pop(0)(sandbox.folder)
-        return result if isinstance(result, CodingResult) else CodingResult(True, "Done.", "session-1", 1.0)
+        return result if isinstance(result, CodingResult) else CodingResult(True, CLOSING, "session-1", 1.0)
 
 
 def answer(value):
@@ -72,12 +82,22 @@ def answer(value):
 def test_the_change_is_committed_on_a_branch_of_its_own(config, store, remote):
     coder = Coder(answer(42))
     result = work("PAY-1", config, store, remote=remote, coder=coder)
-    assert (result.branch, result.tries, result.summary) == ("taskbot/PAY-1", 1, "Done.")
+    assert (result.branch, result.tries) == ("taskbot/PAY-1", 1)
     assert "-41\n+42" in result.diff and "installed" not in result.diff
     log = subprocess.run(["git", "log", "--format=%an %D %s"], cwd=result.folder, capture_output=True, text=True).stdout
-    assert log.splitlines()[0] == "taskbot HEAD -> taskbot/PAY-1 PAY-1: Fix the answer"
+    assert log.splitlines()[0] == "taskbot HEAD -> taskbot/PAY-1 PAY-1: Correct the answer"
     prompt = coder.calls[0][0]
     assert "1. It says 42." in prompt and "Change answer.txt." in prompt
+
+
+def test_without_text_for_the_public_nothing_from_the_ticket_is_used(config, store, remote):
+    def quiet(folder):
+        answer(42)(folder)
+        return CodingResult(True, "Dana at Acme asked for 42.", "s", 1.0)
+
+    result = work("PAY-1", config, store, remote=remote, coder=Coder(quiet))
+    message = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=result.folder, capture_output=True, text=True)
+    assert message.stdout.strip() == "PAY-1: Changes for this ticket"
 
 
 def test_failing_tests_are_shown_to_the_agent_which_continues(config, store, remote):

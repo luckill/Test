@@ -3,6 +3,7 @@
 #   JIRA_EMAIL            the account the bot signs in as
 #   JIRA_API_TOKEN        an API token for that account
 #   ANTHROPIC_API_KEY     a Claude API key, for reading tickets and writing plans
+#   GITHUB_TOKEN          optional; for `taskbot submit`, to open pull requests
 #   JIRA_WEBHOOK_SECRET   optional; the secret set on the Jira webhook
 
 [jira]

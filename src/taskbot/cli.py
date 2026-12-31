@@ -1,4 +1,4 @@
-"""Command line: `taskbot run`, `taskbot check` and `taskbot work`."""
+"""Command line: `taskbot run`, `taskbot check`, `taskbot work` and `taskbot submit`."""
 
 from __future__ import annotations
 
@@ -13,12 +13,14 @@ from pathlib import Path
 
 import anthropic
 
-from .config import ENV_FILE, Config, ConfigError, load_config, load_env_file
+from .config import ENV_FILE, Column, Config, ConfigError, load_config, load_env_file
 from .coder import CoderError, require_sdk
+from .github import GitHubClient, GitHubError
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
 from .sandbox import SandboxError
 from .store import Store
+from .submit import submit
 from .triage import triage
 from .webhook import PATH, make_server
 from .work import WorkError, work
@@ -62,8 +64,8 @@ def run(
                 raise
 
 
-def check(config: Config, jira: JiraClient) -> bool:
-    """Verify the Jira side of the setup. Prints a line per finding."""
+def check(config: Config, jira: JiraClient, github: GitHubClient | None = None) -> bool:
+    """Verify the Jira side of the setup, and the GitHub token if there is one. Prints a line per finding."""
     ok = True
     try:
         print(f"Signed in to {config.jira_base_url} as {jira.myself()}")
@@ -83,6 +85,15 @@ def check(config: Config, jira: JiraClient) -> bool:
             ok = False
         else:
             print(f"{project} -> {repo}: all {len(config.columns)} columns found")
+        if github:
+            try:
+                pushes = github.can_push(repo)
+            except GitHubError as error:
+                print(f"{project} -> {repo}: {error}")
+                ok = False
+                continue
+            print(f"{project} -> {repo}: GITHUB_TOKEN {'can' if pushes else 'cannot'} push")
+            ok = ok and pushes
     return ok
 
 
@@ -100,7 +111,24 @@ def work_on(ticket_key: str, config: Config, fresh: bool) -> int:
     print(f"\n{result.diff}\n\n{result.summary}\n\n{result.diff_stat}\n")
     print(f"Tests pass. Tries: {result.tries}. Estimated cost: ${result.cost_usd:.2f}.")
     print(f"Commit {result.commit} on branch {result.branch} in {result.folder}")
-    print("Nothing was pushed, and the ticket was not changed.")
+    print(f"Nothing was pushed, and the ticket was not changed. To open a pull request: taskbot submit {ticket_key}")
+    return 0
+
+
+def submit_work(ticket_key: str, config: Config, jira: JiraClient, github: GitHubClient | None) -> int:
+    """Push one ticket's finished work, open its pull request and move the ticket."""
+    if github is None:
+        print("Set GITHUB_TOKEN, in the environment or in .env", file=sys.stderr)
+        return 1
+    store = Store(config.database_path)
+    try:
+        pull = submit(ticket_key, config, store, jira, github)
+    except (WorkError, GitHubError, JiraError) as error:
+        print(f"{ticket_key}: {error}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    print(f'{pull.url}\n{ticket_key} is in "{config.columns[Column.IN_REVIEW]}"')
     return 0
 
 
@@ -114,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     work_parser = commands.add_parser("work", help="write the code for one planned ticket, on a local branch")
     work_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
     work_parser.add_argument("--fresh", action="store_true", help="delete earlier work on this ticket and start again")
+    submit_parser = commands.add_parser("submit", help="open a pull request for a ticket's finished work")
+    submit_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -126,9 +156,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "work":
         return work_on(args.ticket, config, args.fresh)
     jira = JiraClient(config.jira_base_url, config.jira_email, config.jira_api_token, config.columns)
+    github = GitHubClient(config.github_token) if config.github_token else None
 
     if args.command == "check":
-        return 0 if check(config, jira) else 1
+        return 0 if check(config, jira, github) else 1
+    if args.command == "submit":
+        return submit_work(args.ticket, config, jira, github)
     store = Store(config.database_path)
     # The Claude client reads its credentials from the environment
     # (ANTHROPIC_API_KEY, which load_env_file may have filled in) when the first

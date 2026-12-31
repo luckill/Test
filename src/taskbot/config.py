@@ -94,6 +94,7 @@ class Config:
     model: str = DEFAULT_MODEL  # the Claude model that reads tickets, writes plans and writes code
     repos: Mapping[str, RepoConfig] = field(default_factory=dict)  # GitHub "owner/name" -> its commands
     work_folder: Path = DEFAULT_WORK_FOLDER
+    github_token: str | None = field(default=None, repr=False)  # for pushing branches and opening pull requests
     max_minutes: float = 30  # for the agent's work on one ticket
     max_cost_usd: float = 5  # the same, as Claude Code estimates it
 
@@ -221,6 +222,7 @@ def load_config(path: str | Path, env: Mapping[str, str] | None = None) -> Confi
         webhook=webhook,
         model=str(_table(data, "agent").get("model", DEFAULT_MODEL)),
         repos=repos,
+        github_token=env.get("GITHUB_TOKEN") or None,
         work_folder=path.parent / Path(str(work.get("folder", DEFAULT_WORK_FOLDER))).expanduser(),
         **limits,
     )

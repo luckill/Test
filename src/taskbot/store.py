@@ -61,7 +61,13 @@ CREATE TABLE IF NOT EXISTS bot_comments (
 """
 
 # Columns added after the first version, for databases that already exist.
-_ADDED_COLUMNS = (("tasks", "draft", "TEXT"), ("handoffs", "reply_kind", "TEXT"))
+_ADDED_COLUMNS = (
+    ("tasks", "draft", "TEXT"),
+    ("handoffs", "reply_kind", "TEXT"),
+    ("tasks", "pushed_commit", "TEXT"),
+    ("tasks", "pull_request", "INTEGER"),
+    ("tasks", "pull_request_url", "TEXT"),
+)
 
 # What a reply saved before `reply_kind` existed was, going by the classification.
 _EARLIER_REPLY_KINDS = {"complete": "plan", "partial": "questions", None: "failed"}
@@ -82,6 +88,9 @@ class StoredTask:
     updated_at: str
     plan: str | None = None
     draft: Draft | None = None  # the specification awaiting approval, if any
+    pushed_commit: str | None = None  # what taskbot last pushed to the ticket's branch
+    pull_request: int | None = None
+    pull_request_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -290,6 +299,19 @@ class Store:
         if not changed:
             raise KeyError(f"no task for {source} {ticket_key}")
 
+    def save_pushed_commit(self, source: str, ticket_key: str, commit: str) -> None:
+        self._db.execute(
+            "UPDATE tasks SET pushed_commit = ?, updated_at = ? WHERE source = ? AND ticket_key = ?",
+            (commit, _now(), source, ticket_key),
+        )
+
+    def save_pull_request(self, source: str, ticket_key: str, number: int, url: str) -> None:
+        self._db.execute(
+            "UPDATE tasks SET pull_request = ?, pull_request_url = ?, updated_at = ?"
+            " WHERE source = ? AND ticket_key = ?",
+            (number, url, _now(), source, ticket_key),
+        )
+
 
 def _stored(row: sqlite3.Row) -> StoredTask:
     return StoredTask(
@@ -308,6 +330,9 @@ def _stored(row: sqlite3.Row) -> StoredTask:
         updated_at=row["updated_at"],
         plan=row["plan"],
         draft=Draft(**json.loads(row["draft"])) if row["draft"] else None,
+        pushed_commit=row["pushed_commit"],
+        pull_request=row["pull_request"],
+        pull_request_url=row["pull_request_url"],
     )
 
 

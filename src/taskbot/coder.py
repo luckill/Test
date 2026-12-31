@@ -39,7 +39,19 @@ try to get around its limits.
 - Do not weaken, skip or delete tests to make them pass.
 - If the task cannot be done as specified, change nothing and explain why.
 
-End with a short summary for the ticket's author: what you changed, how you \
+When you are done, end with a message in two parts.
+
+First, the text for the pull request, which anyone may be able to read:
+<pull_request>
+A title of at most 70 characters that says what the change does
+
+A few sentences on what changed and why, for someone reading the code.
+</pull_request>
+Describe only the code. Leave out anything that is known only from the ticket, \
+such as people, customers, internal systems and plans, and do not quote it. Put \
+code names in backticks.
+
+Then a short summary for the ticket's author: what you changed, how you \
 checked each acceptance criterion, and anything they should look at closely."""
 
 
