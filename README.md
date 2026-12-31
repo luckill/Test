@@ -153,9 +153,11 @@ It needs a Claude API key in `ANTHROPIC_API_KEY`.
 | None | Drafts a story, acceptance criteria, an out-of-scope list and its assumptions (`taskbot/draft.py`), writes a plan for that draft, posts both in one comment and moves the ticket to "Plan review". Nothing starts until the draft is approved. |
 
 Moving a ticket back to "Ready for agent" is a new hand-off, so the check
-runs again. Replies written in the ticket's comments after the agent's
-questions are added to the story, so answering in a comment works as well as
-editing the description.
+runs again. Write the story and the acceptance criteria in the ticket's
+description, under the headings in `templates/story.md`. Acceptance criteria
+are only read from there. Replies in the comments are passed to the model as
+background, so criteria listed in a comment do not count as given and the
+service drafts its own.
 
 ### Approving a draft
 

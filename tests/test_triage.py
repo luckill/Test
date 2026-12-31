@@ -104,6 +104,12 @@ def test_classify(result, expected):
     assert classify(result) is expected
 
 
+CRITERIA_HINT = (
+    "If you have acceptance criteria, list them in the description under the heading "
+    "**Acceptance criteria**. If not, I will draft them."
+)
+
+
 def test_questions_cover_the_gaps_and_nothing_else():
     result = readiness(
         criteria=UNCLEAR, pointers=UNCLEAR, out_of_scope=PRESENT,
@@ -113,16 +119,16 @@ def test_questions_cover_the_gaps_and_nothing_else():
         ],
     )
     assert questions_comment(result) == (
-        "I can't start on this yet. Please answer the questions below, in a comment or by "
-        "editing the description, then move the ticket back to **Ready for agent**.\n"
+        "I can't start on this yet. Please answer the questions below in the ticket's "
+        "description, not in a comment, then move the ticket back to **Ready for agent**.\n"
         "\n**Acceptance criteria**\n\n"
         f'- "Handles errors well": {ERRORS_QUESTION}\n'
         "\n**Pointers**\n\n"
         "- Which file is 'the usual one'?"
     )
     nothing_given = questions_comment(readiness(story=MISSING, criteria=MISSING))
-    assert nothing_given.endswith("**Ready for agent**.\n\n**Story**\n\n- What should change?")
-    assert "Acceptance criteria" not in nothing_given  # the agent drafts those itself
+    # Missing criteria are not a question: the author is told where they go, or the agent drafts them.
+    assert nothing_given.endswith(f"**Ready for agent**.\n\n{CRITERIA_HINT}\n\n**Story**\n\n- What should change?")
 
 
 # -- the complete path ------------------------------------------------------
@@ -157,8 +163,8 @@ def test_partial_story_gets_questions_and_moves_to_needs_info(world):
     received, questions = world.site.comment_texts("PAY-1")
     assert received == "Task received"
     assert questions == (
-        "I can't start on this yet. Please answer the questions below, in a comment or by "
-        "editing the description, then move the ticket back to **Ready for agent**.\n"
+        "I can't start on this yet. Please answer the questions below in the ticket's "
+        "description, not in a comment, then move the ticket back to **Ready for agent**.\n"
         "\n**Acceptance criteria**\n\n"
         f'- "A test covers it.": {ERRORS_QUESTION}'
     )
@@ -220,7 +226,7 @@ def test_an_edited_description_is_checked_without_reading_comments(world):
 
 # -- no acceptance criteria: the agent drafts and waits for approval ---------
 
-DRAFT_OPENING = "This ticket has no acceptance criteria, so I drafted them"
+DRAFT_OPENING = "The ticket's description has no acceptance criteria, so I drafted them"
 DRAFT = Draft(**drafted())
 APPROVED_STORY = (
     "As a customer, I want a refund in the currency I paid in, so that I get back what I paid.\n\n"
@@ -242,7 +248,7 @@ def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
     received, draft = world.site.comment_texts("PAY-2")
     assert received == "Task received"
     assert draft == (
-        "This ticket has no acceptance criteria, so I drafted them, with a story and a plan. "
+        "The ticket's description has no acceptance criteria, so I drafted them, with a story and a plan. "
         "I have not started.\n"
         "\n**Story**\n\n"
         "As a customer, I want a refund in the currency I paid in, so that I get back what I paid.\n"
@@ -253,7 +259,8 @@ def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
         "\n**Assumptions**\n\n- Refunds are issued for the full amount.\n"
         f"\n**Technical plan**\n\n{PLAN}\n\n"
         "To approve this, move the ticket back to **Ready for agent** and I will start. To change "
-        "it, reply in a comment or edit the description first, then move the ticket back."
+        "it, first write the story and acceptance criteria you want in the ticket's description, "
+        "not in a comment, then move the ticket back."
     )
     assert world.status("PAY-2") == "Plan review"
     stored = world.task("PAY-2")
@@ -373,8 +380,9 @@ def test_a_ticket_that_says_nothing_is_asked_what_is_wanted_and_then_drafted_fro
 
     received, asked = world.site.comment_texts("PAY-2")
     assert asked == (
-        "I can't start on this yet. Please answer the questions below, in a comment or by "
-        "editing the description, then move the ticket back to **Ready for agent**.\n"
+        "I can't start on this yet. Please answer the questions below in the ticket's "
+        "description, not in a comment, then move the ticket back to **Ready for agent**.\n"
+        f"\n{CRITERIA_HINT}\n"
         "\n**Story**\n\n- What should change?"
     )
     assert world.status("PAY-2") == "Needs info"
