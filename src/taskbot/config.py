@@ -1,4 +1,4 @@
-"""Load and validate the config file. Secrets come from the environment."""
+"""Load and validate the config file. Secrets come from the environment or a .env file."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, MutableMapping
 
 from .llm import DEFAULT_MODEL
 from .task import TaskType
@@ -50,6 +50,9 @@ DEFAULT_ISSUE_TYPES = {
     "subtask": TaskType.CHORE,
 }
 
+ENV_FILE = ".env"  # looked for next to the config file
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]+")
 _REPO = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+")
 
@@ -80,6 +83,36 @@ class Config:
 
     def task_type(self, issue_type: str) -> TaskType | None:
         return self.issue_types.get(issue_type.casefold())
+
+
+def load_env_file(path: str | Path, env: MutableMapping[str, str] | None = None) -> None:
+    """Fill in unset environment variables from the NAME=value lines of a file.
+
+    A variable that already has a value keeps it. A missing file is not an error.
+    """
+    env = os.environ if env is None else env
+    path = Path(path)
+    try:
+        # Notepad may put a byte order mark at the start of the file.
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as error:
+        raise ConfigError(f"{path}: cannot read it: {error}") from None
+
+    for number, line in enumerate(lines, start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.removeprefix("export ").partition("=")
+        name, value = name.strip(), value.strip()
+        if not separator or not _ENV_NAME.fullmatch(name):
+            # The line may hold a secret, so the message does not repeat it.
+            raise ConfigError(f"{path}: line {number} is not NAME=value")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if value and not env.get(name):
+            env[name] = value
 
 
 def load_config(path: str | Path, env: Mapping[str, str] | None = None) -> Config:

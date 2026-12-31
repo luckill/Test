@@ -1,6 +1,6 @@
 import pytest
 
-from taskbot.config import Column, ConfigError, load_config
+from taskbot.config import Column, ConfigError, load_config, load_env_file
 from taskbot.task import TaskType
 
 ENV = {"JIRA_EMAIL": "bot@example.com", "JIRA_API_TOKEN": "token"}
@@ -67,3 +67,45 @@ def test_example_config_loads():
 
     example = Path(__file__).parent.parent / "config.example.toml"
     assert load_config(example, ENV).projects == {"PAY": "your-org/payments"}
+
+
+def test_env_file_fills_in_what_the_environment_lacks(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(
+        "\ufeff# the bot's account\n\nJIRA_EMAIL=bot@example.com\nexport JIRA_API_TOKEN = 'a=b#c'\n"
+        'ANTHROPIC_API_KEY="key"\nJIRA_WEBHOOK_SECRET=\n',
+        encoding="utf-8",
+    )
+    env = {"JIRA_API_TOKEN": ""}  # set but empty counts as unset
+    load_env_file(path, env)
+    assert env == {"JIRA_EMAIL": "bot@example.com", "JIRA_API_TOKEN": "a=b#c", "ANTHROPIC_API_KEY": "key"}
+
+
+def test_environment_wins_over_the_env_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("JIRA_API_TOKEN=from-file\n")
+    env = {"JIRA_API_TOKEN": "from-environment"}
+    load_env_file(path, env)
+    assert env == {"JIRA_API_TOKEN": "from-environment"}
+
+
+def test_missing_env_file_is_fine(tmp_path):
+    env = {}
+    load_env_file(tmp_path / ".env", env)
+    assert env == {}
+
+
+@pytest.mark.parametrize("line", ["hunter2", "JIRA API TOKEN=hunter2", "=hunter2"])
+def test_malformed_env_line_is_reported_without_its_content(tmp_path, line):
+    path = tmp_path / ".env"
+    path.write_text(f"JIRA_EMAIL=bot@example.com\n{line}\n")
+    with pytest.raises(ConfigError, match="line 2 is not NAME=value") as caught:
+        load_env_file(path, {})
+    assert "hunter2" not in str(caught.value)
+
+
+def test_unreadable_env_file_is_a_config_error(tmp_path):
+    path = tmp_path / ".env"
+    path.write_bytes("JIRA_EMAIL=bot@example.com".encode("utf-16"))
+    with pytest.raises(ConfigError, match="cannot read it"):
+        load_env_file(path, {})

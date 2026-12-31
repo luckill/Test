@@ -51,6 +51,15 @@ export JIRA_API_TOKEN=...
 export ANTHROPIC_API_KEY=...
 ```
 
+Or put them in a `.env` file next to `config.toml`, one `NAME=value` per line.
+Start from the example, which git ignores once it is copied:
+
+```sh
+cp .env.example .env
+```
+
+A variable that is already set in the environment wins over the file.
+
 Comments are posted as this account, so give the bot an account of its own. It
 needs permission to browse, comment on and transition tickets in the mapped
 projects. Create the token at
@@ -114,8 +123,8 @@ Once the service has a public URL:
    - Event: work item updated (`jira:issue_updated`)
    - JQL filter: `status = "Ready for agent"`
 3. If you set a secret on the webhook, put the same value in
-   `JIRA_WEBHOOK_SECRET`. Deliveries without a valid signature are then
-   rejected.
+   `JIRA_WEBHOOK_SECRET`, in the environment or in `.env`. Deliveries without
+   a valid signature are then rejected.
 
 Polling keeps running as a safety net for missed deliveries. Raise
 `poll_interval_seconds` if you want it to run less often.

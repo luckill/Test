@@ -67,6 +67,21 @@ def test_check_reports_missing_columns(tmp_path, capsys):
     assert "PAY -> acme/payments: missing columns: Needs info, Plan review, In review" in out
 
 
+def test_credentials_are_read_from_the_env_file_beside_the_config(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text(
+        '[jira]\nbase_url = "https://example.atlassian.net"\n[jira.projects]\nPAY = "acme/payments"\n'
+    )
+    (tmp_path / ".env").write_text("JIRA_EMAIL=bot@example.com\nJIRA_API_TOKEN=from-file\n")
+    # Empty counts as unset, and monkeypatch restores what main() fills in.
+    monkeypatch.setenv("JIRA_EMAIL", "")
+    monkeypatch.setenv("JIRA_API_TOKEN", "")
+    seen = []
+    monkeypatch.setattr(cli, "check", lambda config, jira: seen.append(config) or True)
+
+    assert cli.main(["--config", str(tmp_path / "config.toml"), "check"]) == 0
+    assert (seen[0].jira_email, seen[0].jira_api_token) == ("bot@example.com", "from-file")
+
+
 def wait_for(condition, timeout=5.0):
     deadline = time.monotonic() + timeout
     while not condition():
