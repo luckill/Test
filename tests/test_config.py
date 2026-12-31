@@ -1,6 +1,6 @@
 import pytest
 
-from taskbot.config import Column, ConfigError, load_config, load_env_file
+from taskbot.config import Column, ConfigError, RepoConfig, load_config, load_env_file
 from taskbot.task import TaskType
 
 ENV = {"JIRA_EMAIL": "bot@example.com", "JIRA_API_TOKEN": "token"}
@@ -109,3 +109,24 @@ def test_unreadable_env_file_is_a_config_error(tmp_path):
     path.write_bytes("JIRA_EMAIL=bot@example.com".encode("utf-16"))
     with pytest.raises(ConfigError, match="cannot read it"):
         load_env_file(path, {})
+
+
+def test_repos_and_work_limits(tmp_path):
+    content = MINIMAL + (
+        '[repos."acme/payments"]\nsetup = "make deps"\ntest = "make test"\nlocalhost = true\n'
+        '[work]\nmax_minutes = 5\nmax_cost_usd = 0.5\nfolder = "clones"\n'
+    )
+    config = load_config(write(tmp_path, content), ENV)
+    assert config.repos["acme/payments"] == RepoConfig(test="make test", setup="make deps", localhost=True)
+    assert (config.max_minutes, config.max_cost_usd) == (5, 0.5)
+    assert config.work_folder == tmp_path / "clones"
+
+
+@pytest.mark.parametrize("section, message", [
+    ('[repos."acme/payments"]\nsetup = "make deps"\n', "set test"),
+    ('[repos.payments]\ntest = "make test"\n', "owner/name"),
+    ("[work]\nmax_cost_usd = 0\n", "max_cost_usd"),
+])
+def test_mistakes_in_repos_and_work_are_reported(tmp_path, section, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, MINIMAL + section), ENV)

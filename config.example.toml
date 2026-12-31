@@ -27,6 +27,19 @@ PAY = "your-org/payments"
 # [agent]
 # model = "claude-opus-5-5"
 
+# How `taskbot work` runs a repo's tests, and what it runs first in a fresh clone.
+# Only setup has internet access.
+# [repos."your-org/payments"]
+# setup = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'"
+# test = ".venv/bin/python -m pytest"
+# localhost = true   # only if the tests start or call servers on this computer
+
+# Only needed to change the limits for one ticket, or where the clones go.
+# [work]
+# max_minutes = 30
+# max_cost_usd = 5
+# folder = "~/.taskbot/work"
+
 [database]
 # Relative paths are resolved against this file's folder.
 path = "tasks.db"

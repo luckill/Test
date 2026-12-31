@@ -1,4 +1,4 @@
-"""Command line: `taskbot run` and `taskbot check`."""
+"""Command line: `taskbot run`, `taskbot check` and `taskbot work`."""
 
 from __future__ import annotations
 
@@ -14,11 +14,14 @@ from pathlib import Path
 import anthropic
 
 from .config import ENV_FILE, Config, ConfigError, load_config, load_env_file
+from .coder import CoderError, require_sdk
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
+from .sandbox import SandboxError
 from .store import Store
 from .triage import triage
 from .webhook import PATH, make_server
+from .work import WorkError, work
 
 log = logging.getLogger("taskbot")
 
@@ -83,6 +86,24 @@ def check(config: Config, jira: JiraClient) -> bool:
     return ok
 
 
+def work_on(ticket_key: str, config: Config, fresh: bool) -> int:
+    """Implement one planned ticket on a local branch and show the change."""
+    store = Store(config.database_path)
+    try:
+        require_sdk()
+        result = work(ticket_key, config, store, fresh=fresh)
+    except (WorkError, CoderError, SandboxError) as error:
+        print(f"{ticket_key}: {error}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    print(f"\n{result.diff}\n\n{result.summary}\n\n{result.diff_stat}\n")
+    print(f"Tests pass. Tries: {result.tries}. Estimated cost: ${result.cost_usd:.2f}.")
+    print(f"Commit {result.commit} on branch {result.branch} in {result.folder}")
+    print("Nothing was pushed, and the ticket was not changed.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="taskbot")
     parser.add_argument("--config", default="config.toml", help="path to the config file")
@@ -90,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     run_parser = commands.add_parser("run", help="watch Jira and record tasks")
     run_parser.add_argument("--once", action="store_true", help="poll once and exit")
     commands.add_parser("check", help="verify the Jira credentials and board columns")
+    work_parser = commands.add_parser("work", help="write the code for one planned ticket, on a local branch")
+    work_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
+    work_parser.add_argument("--fresh", action="store_true", help="delete earlier work on this ticket and start again")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -99,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as error:
         print(f"Config error: {error}", file=sys.stderr)
         return 2
+    if args.command == "work":
+        return work_on(args.ticket, config, args.fresh)
     jira = JiraClient(config.jira_base_url, config.jira_email, config.jira_api_token, config.columns)
 
     if args.command == "check":

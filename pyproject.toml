@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = ["markdown-it-py>=3,<5", "anthropic>=2.8,<3"]
 
 [project.optional-dependencies]
+work = ["claude-agent-sdk>=0.2.205,<0.3"]
 dev = ["pytest>=8", "jsonschema>=4"]
 
 [project.scripts]

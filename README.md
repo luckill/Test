@@ -184,9 +184,9 @@ it to "Needs info" and does not retry on its own. A failed call to Jira or to
 the Claude API is retried on the next poll, without asking the model again or
 posting a comment twice.
 
-"Starts work" currently means the task is marked `in_progress` and
-`start_work` in `taskbot/triage.py` is called. That function is the place for
-the implementation step, which does not exist yet.
+"Starts work" currently means the task is marked `in_progress`. The code is
+written when you run [`taskbot work`](#writing-the-code). `start_work` in
+`taskbot/triage.py` is the place to start that automatically.
 
 The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 
@@ -194,6 +194,55 @@ The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 [agent]
 model = "claude-haiku-5-5"
 ```
+
+## Writing the code
+
+`taskbot work` implements one ticket that is `in_progress` with a plan, and
+shows you the change. It works on this computer only: it pushes nothing and
+does not touch the ticket. It needs macOS, for the sandbox.
+
+Install the Claude Agent SDK, and tell taskbot how to test the repo in
+`config.toml`:
+
+```sh
+.venv/bin/pip install -e '.[work]'
+```
+
+```toml
+[repos."your-org/payments"]
+setup = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'"
+test = ".venv/bin/python -m pytest"
+```
+
+```sh
+.venv/bin/taskbot work PAY-123
+.venv/bin/taskbot work PAY-123 --fresh   # delete the earlier try and start again
+```
+
+1. **Clone** (`taskbot/work.py`). The repo is cloned to `~/.taskbot/work/PAY-123`
+   with your own git sign-in, on a new branch `taskbot/PAY-123`.
+2. **Baseline.** `setup` and then `test` are run. If the tests already fail,
+   it stops there, before the model is asked anything.
+3. **Code** (`taskbot/coder.py`). Claude gets the task and the plan and edits
+   the clone.
+4. **Test.** taskbot runs `test` itself. If it fails, Claude sees the output and
+   gets two more tries.
+5. **Commit.** The change is committed to the branch and printed. If anything
+   went wrong, the unfinished change is left in the folder.
+
+One ticket may take 30 minutes and $5 of Claude's time, unless `[work]` says
+otherwise. The cost is Claude Code's own estimate at list prices, so the limit
+can be passed by a little.
+
+**What is kept out of reach.** Claude's file tools only work inside the clone.
+Every command, the tests included, runs in the macOS sandbox
+(`taskbot/sandbox.py`): it can write only to the ticket's folder, cannot read
+your home folder, has no internet access and sees none of the service's
+secrets. `setup` is the exception that has internet access, and it runs before
+Claude has changed anything. If the repo's tests need servers on this computer,
+set `localhost = true` for the repo. Its commands can then reach every local
+server, so use it only when needed. Once you run the changed code
+yourself, none of this applies, so read the diff first.
 
 ## For later phases
 
