@@ -87,8 +87,10 @@ def classify(readiness: Readiness) -> Classification:
 def questions_comment(readiness: Readiness) -> str:
     """The comment that asks about the gaps: one question per gap, and nothing else.
 
-    Missing acceptance criteria are not asked for. The agent drafts them
-    once it knows what is wanted.
+    The answers are asked for in the description, because that is the only
+    place acceptance criteria are read from. Missing criteria do not raise a
+    question: the author is told where to put them, and the agent drafts them
+    if there are none.
     """
     sections: list[tuple[str, list[str]]] = []
     if readiness.story.status is not FieldStatus.PRESENT:
@@ -106,9 +108,15 @@ def questions_comment(readiness: Readiness) -> str:
             sections.append((title, [check.question]))
 
     lines = [
-        "I can't start on this yet. Please answer the questions below, in a comment or by "
-        "editing the description, then move the ticket back to **Ready for agent**."
+        "I can't start on this yet. Please answer the questions below in the ticket's "
+        "description, not in a comment, then move the ticket back to **Ready for agent**."
     ]
+    if readiness.acceptance_criteria.status is FieldStatus.MISSING:
+        lines += [
+            "",
+            "If you have acceptance criteria, list them in the description under the heading "
+            "**Acceptance criteria**. If not, I will draft them.",
+        ]
     for title, questions in sections:
         lines += ["", f"**{title}**", ""] + [f"- {question}" for question in questions]
     return "\n".join(lines)
@@ -121,7 +129,7 @@ def plan_comment(plan: str) -> str:
 def draft_comment(draft: Draft, plan: str) -> str:
     """The comment for a ticket without acceptance criteria: the drafted specification and its plan."""
     lines = [
-        "This ticket has no acceptance criteria, so I drafted them, with a story and a plan. "
+        "The ticket's description has no acceptance criteria, so I drafted them, with a story and a plan. "
         "I have not started.",
         "", "**Story**", "", draft.story,
     ]
@@ -136,7 +144,8 @@ def draft_comment(draft: Draft, plan: str) -> str:
         "", "**Technical plan**", "", plan,
         "",
         "To approve this, move the ticket back to **Ready for agent** and I will start. To change "
-        "it, reply in a comment or edit the description first, then move the ticket back.",
+        "it, first write the story and acceptance criteria you want in the ticket's description, "
+        "not in a comment, then move the ticket back.",
     ]
     return "\n".join(lines)
 

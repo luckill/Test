@@ -9,10 +9,11 @@ import sys
 import threading
 import time
 from functools import partial
+from pathlib import Path
 
 import anthropic
 
-from .config import Config, ConfigError, load_config
+from .config import ENV_FILE, Config, ConfigError, load_config, load_env_file
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
 from .store import Store
@@ -93,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        load_env_file(Path(args.config).parent / ENV_FILE)
         config = load_config(args.config)
     except ConfigError as error:
         print(f"Config error: {error}", file=sys.stderr)
@@ -103,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if check(config, jira) else 1
     store = Store(config.database_path)
     # The Claude client reads its credentials from the environment
-    # (ANTHROPIC_API_KEY) when the first ticket is assessed.
+    # (ANTHROPIC_API_KEY, which load_env_file may have filled in) when the first
+    # ticket is assessed.
     assess = partial(triage, jira=jira, store=store, claude=anthropic.Anthropic(), model=config.model)
     try:
         run(config, jira, store, once=args.once, triage=assess)
