@@ -4,7 +4,7 @@ import pytest
 
 from helpers import make_config
 from taskbot import cli
-from taskbot.coder import CodingResult
+from taskbot.agent import AgentResult
 from taskbot.config import RepoConfig
 from taskbot.sandbox import CommandResult, Sandbox
 from taskbot.store import Store
@@ -49,7 +49,7 @@ def remote(tmp_path):
 def config(tmp_path):
     # Passes on the untouched repo and on the right answer, and fails on any other.
     repo = RepoConfig(test="grep -qE '^4[12]$' answer.txt || { echo wrong answer; exit 1; }", setup="touch installed")
-    return make_config(tmp_path, repos={"acme/payments": repo}, work_folder=tmp_path / "work")
+    return make_config(tmp_path, repos={"acme/payments": repo}, work_folder=tmp_path / "work", review_rounds=0)
 
 
 @pytest.fixture
@@ -72,7 +72,7 @@ class Coder:
     def __call__(self, prompt, sandbox, state, model, budget, timeout, session_id):
         self.calls.append((prompt, budget, session_id))
         result = self.steps.pop(0)(sandbox.folder)
-        return result if isinstance(result, CodingResult) else CodingResult(True, CLOSING, "session-1", 1.0)
+        return result if isinstance(result, AgentResult) else AgentResult(True, CLOSING, "session-1", 1.0)
 
 
 def answer(value):
@@ -93,7 +93,7 @@ def test_the_change_is_committed_on_a_branch_of_its_own(config, store, remote):
 def test_without_text_for_the_public_nothing_from_the_ticket_is_used(config, store, remote):
     def quiet(folder):
         answer(42)(folder)
-        return CodingResult(True, "Dana at Acme asked for 42.", "s", 1.0)
+        return AgentResult(True, "Dana at Acme asked for 42.", "s", 1.0)
 
     result = work("PAY-1", config, store, remote=remote, coder=Coder(quiet))
     message = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=result.folder, capture_output=True, text=True)
@@ -124,7 +124,7 @@ def test_the_cost_limit_covers_all_tries(tmp_path, store, remote, config):
 
 @pytest.mark.parametrize("step, message", [
     (lambda folder: None, "changed nothing"),
-    (lambda folder: CodingResult(False, "error_max_budget_usd", "s", 5.0), "error_max_budget_usd"),
+    (lambda folder: AgentResult(False, "error_max_budget_usd", "s", 5.0), "error_max_budget_usd"),
 ])
 def test_an_agent_that_stops_or_does_nothing_is_a_failure(config, store, remote, step, message):
     with pytest.raises(WorkError, match=message):

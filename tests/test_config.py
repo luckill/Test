@@ -114,11 +114,11 @@ def test_unreadable_env_file_is_a_config_error(tmp_path):
 def test_repos_and_work_limits(tmp_path):
     content = MINIMAL + (
         '[repos."acme/payments"]\nsetup = "make deps"\ntest = "make test"\nlocalhost = true\n'
-        '[work]\nmax_minutes = 5\nmax_cost_usd = 0.5\nfolder = "clones"\n'
+        '[work]\nmax_minutes = 5\nmax_cost_usd = 0.5\nreview_rounds = 0\nfolder = "clones"\n'
     )
     config = load_config(write(tmp_path, content), ENV)
     assert config.repos["acme/payments"] == RepoConfig(test="make test", setup="make deps", localhost=True)
-    assert (config.max_minutes, config.max_cost_usd) == (5, 0.5)
+    assert (config.max_minutes, config.max_cost_usd, config.review_rounds) == (5, 0.5, 0)
     assert config.work_folder == tmp_path / "clones"
 
 
@@ -126,6 +126,7 @@ def test_repos_and_work_limits(tmp_path):
     ('[repos."acme/payments"]\nsetup = "make deps"\n', "set test"),
     ('[repos.payments]\ntest = "make test"\n', "owner/name"),
     ("[work]\nmax_cost_usd = 0\n", "max_cost_usd"),
+    ("[work]\nreview_rounds = -1\n", "review_rounds"),
 ])
 def test_mistakes_in_repos_and_work_are_reported(tmp_path, section, message):
     with pytest.raises(ConfigError, match=message):

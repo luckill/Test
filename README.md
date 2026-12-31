@@ -227,10 +227,19 @@ test = ".venv/bin/python -m pytest"
    the clone.
 4. **Test.** taskbot runs `test` itself. If it fails, Claude sees the output and
    gets two more tries.
-5. **Commit.** The change is committed to the branch and printed. If anything
-   went wrong, the unfinished change is left in the folder.
+5. **Review** (`taskbot/review.py`). A second Claude, which has not seen the
+   first one's conversation, reads the change and the code around it. It can run
+   commands but cannot edit the clone. Blocking problems go back to the first
+   one, and the tests and the review run again, for up to two rounds of fixes.
+   Set `review_rounds` under `[work]` to change that, or to 0 for no review.
+6. **Commit.** The change is committed to the branch and printed. If anything
+   went wrong, the unfinished change is left in the folder. If only a review or
+   its fixes went wrong, the last version that passed the tests is committed.
 
-One ticket may take 30 minutes and $5 of Claude's time, unless `[work]` says
+What the reviewer still sees, and its smaller points, are printed and later go on
+the ticket. They do not stop you from submitting.
+
+One ticket may take 30 minutes and $5 of Claude's time, the review included, unless `[work]` says
 otherwise. The cost is Claude Code's own estimate at list prices, so the limit
 can be passed by a little.
 

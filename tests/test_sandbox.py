@@ -34,6 +34,14 @@ def test_commands_write_to_their_own_folders_only(box, tmp_path):
 
 
 @needs_sandbox
+def test_the_folder_itself_can_be_made_read_only(box):
+    (box.folder / "a").write_text("hi")
+    reader = Sandbox(box.folder, box.home, box.temp, read_only=(box.folder,))
+    assert reader.run("cat a && touch $TMPDIR/b", 10).output == "hi"
+    assert not reader.run("echo changed > a", 10).ok and (box.folder / "a").read_text() == "hi"
+
+
+@needs_sandbox
 def test_other_files_cannot_be_read(box, tmp_path):
     (tmp_path / "secret").write_text("hunter2")
     (box.folder / "link").symlink_to(tmp_path / "secret")

@@ -39,6 +39,7 @@ PAY = "your-org/payments"
 # [work]
 # max_minutes = 30
 # max_cost_usd = 5
+# review_rounds = 2   # how often review findings go back to be fixed; 0 turns the review off
 # folder = "~/.taskbot/work"
 
 [database]

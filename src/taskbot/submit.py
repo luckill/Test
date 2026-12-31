@@ -5,7 +5,7 @@ finished by running it again. Nothing is ever merged here.
 
 The pull request may be public while the ticket is not. So it carries only the
 ticket's key and what the agent wrote for it, and the agent's longer summary
-goes on the ticket.
+and the review go on the ticket.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def submit(
     # One comment for each version of the change that is handed over.
     comment_key = (source, ticket_key, f"pull-request-{pull.number}-{finished.commit}", COMMENT)
     if not store.has_comment(*comment_key):
-        text = f"This is ready for review: [pull request {pull.number}]({pull.url})\n\n{finished.summary}"
+        text = f"This is ready for review: [pull request {pull.number}]({pull.url})\n\n{finished.summary}\n\n{finished.review}".strip()
         store.record_comment(*comment_key, jira.post_comment(ticket_key, text))
     jira.move_ticket(ticket_key, Column.IN_REVIEW)
     store.set_status(source, ticket_key, TaskStatus.IN_REVIEW)

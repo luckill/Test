@@ -21,9 +21,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
-from .coder import CodingResult, write_code
+from .agent import AgentResult
+from .coder import write_code
 from .config import Config
 from .readiness import render_task
+from .review import Review, review_change
 from .sandbox import Sandbox
 from .store import Store, StoredTask
 from .task import TaskStatus
@@ -37,6 +39,7 @@ _PULL_REQUEST = re.compile(r"<pull_request>(.*?)</pull_request>", re.DOTALL)
 RETRIES = 2  # further tries after the first one fails the tests
 SETUP_TIMEOUT = 600
 TEST_TIMEOUT = 600
+DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
 AUTHOR = ("-c", "user.name=taskbot", "-c", "user.email=taskbot@localhost")
 
 
@@ -50,6 +53,7 @@ class WorkResult:
     branch: str
     commit: str
     summary: str
+    review: str
     diff_stat: str
     diff: str
     tries: int
@@ -100,6 +104,7 @@ class Finished:
     description: str  # for the pull request
     summary: str  # for the ticket
     test_command: str
+    review: str = ""  # what the review found, for the ticket
 
     def save(self, space: Workspace) -> None:
         _finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -123,7 +128,8 @@ def work(
     *,
     fresh: bool = False,
     remote: str | None = None,
-    coder: Callable[..., CodingResult] = write_code,
+    coder: Callable[..., AgentResult] = write_code,
+    reviewer: Callable[..., Review] = review_change,
 ) -> WorkResult:
     """Implement a task whose plan is ready. Raises WorkError when that fails."""
     task = _planned_task(ticket_key, store)
@@ -150,54 +156,146 @@ def work(
     if space.git("status", "--porcelain", "--ignore-submodules=all"):
         raise WorkError("setup or the tests leave files behind that git does not ignore. Add them to .gitignore first")
 
-    deadline = time.monotonic() + config.max_minutes * 60
-    prompt, session_id, cost = _first_prompt(task, repo.test), None, 0.0
-    for attempt in range(1, RETRIES + 2):
-        seconds, budget = deadline - time.monotonic(), config.max_cost_usd - cost
-        if seconds <= 0 or budget <= 0:
-            raise WorkError(f"the {'time' if seconds <= 0 else 'cost'} limit was reached with the tests still failing. "
-                            f"The unfinished change is in {space.repo}")
-        log.info("%s: Claude is working (try %d of %d)", ticket_key, attempt, RETRIES + 1)
-        coded = coder(prompt, sandbox, space.state, config.model, budget, seconds, session_id)
-        cost, session_id = cost + coded.cost_usd, coded.session_id
-        if not coded.ok:
-            raise WorkError(f"Claude stopped: {coded.summary}. Any unfinished change is in {space.repo}")
-
-        # Staged before the tests run, so files the tests write are not committed.
-        space.git("add", "--all")
-        if _embeds_repository(space):
-            raise WorkError(f"the change contains a git repository of its own. It is in {space.repo}")
-        if not space.git("diff", "--cached", "--name-only", "--ignore-submodules=all", base):
-            raise WorkError(f"Claude changed nothing. It said:\n\n{coded.summary}")
-        log.info("%s: running the tests", ticket_key)
-        tests = sandbox.run(repo.test, TEST_TIMEOUT)
-        if tests.ok:
+    limits = _Limits(time.monotonic() + config.max_minutes * 60, config.max_cost_usd)
+    coding = _Coding(ticket_key, space, sandbox, base, repo.test, config.model, limits, coder)
+    version, fixes = coding.run(_first_prompt(task, repo.test)), 0
+    review, earlier, problem = None, None, None
+    while config.review_rounds:
+        log.info("%s: reviewing the change", ticket_key)
+        try:
+            review = _review(task, version, coding, reviewer, earlier)
+            if review.error or not review.blocking or fixes == config.review_rounds:
+                break
+            log.info("%s: the review found %d blocking problem(s)", ticket_key, len(review.blocking))
+            fixes += 1
+            fixed = coding.run(_fix_prompt(review))
+        except WorkError as error:
+            # A version whose tests pass is worth more than an unfinished fix.
+            problem = str(error).splitlines()[0]
             break
-        log.info("%s: the tests failed", ticket_key)
-        prompt = _retry_prompt(repo.test, tests.output)
-    else:
-        raise WorkError(f"the tests still fail after {attempt} tries. The change is in {space.repo}\n\n{tests.output}")
+        if fixed.tree == version.tree:
+            version = fixed  # Nothing was changed, only answered, so there is nothing new to review.
+            break
+        version, earlier, review = fixed, (review, fixed.message), None
 
-    title, description, summary = _closing_message(ticket_key, coded.summary)
+    space.git("read-tree", version.tree)
+    title, description, summary = _closing_message(ticket_key, version.message)
+    notes = _review_notes(review, fixes, problem, enabled=config.review_rounds > 0)
     space.git(*AUTHOR, "commit", "--quiet", "--no-gpg-sign", "-m", title)
+    if not problem:  # otherwise the unfinished fix is left there to look at
+        space.git("reset", "--quiet", "--hard", "HEAD")
     finished = Finished(
         branch=branch,
         base_branch=space.git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/"),
         commit=space.git("rev-parse", "HEAD"),
-        title=title, description=description, summary=summary, test_command=repo.test,
+        title=title, description=description, summary=summary, test_command=repo.test, review=notes,
     )
     finished.save(space)
-    diff = ("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
     return WorkResult(
         folder=space.repo,
         branch=branch,
         commit=finished.commit[:7],
         summary=f"{title}\n\n{description}\n\n{summary}",
-        diff_stat=space.git(*diff, "--stat", base, "HEAD"),
-        diff=space.git(*diff, base, "HEAD"),
-        tries=attempt,
-        cost_usd=cost,
+        review=notes,
+        diff_stat=space.git(*DIFF, "--stat", base, "HEAD"),
+        diff=space.git(*DIFF, base, "HEAD"),
+        tries=coding.tries,
+        cost_usd=limits.spent,
     )
+
+
+@dataclass
+class _Limits:
+    """What is left of the time and money for one ticket, for every agent run together."""
+
+    deadline: float
+    max_cost_usd: float
+    spent: float = 0.0
+
+    def left(self, doing: str) -> tuple[float, float]:
+        budget, seconds = self.max_cost_usd - self.spent, self.deadline - time.monotonic()
+        if budget <= 0 or seconds <= 0:
+            raise WorkError(f"the {'cost' if budget <= 0 else 'time'} limit was reached {doing}")
+        return budget, seconds
+
+
+@dataclass(frozen=True)
+class _Version:
+    """A state of the change whose tests passed."""
+
+    tree: str  # git's id for the files
+    message: str  # what the agent said about it
+
+
+@dataclass
+class _Coding:
+    """The coding agent's work on one ticket, as one conversation."""
+
+    ticket_key: str
+    space: Workspace
+    sandbox: Sandbox
+    base: str
+    test: str
+    model: str
+    limits: _Limits
+    coder: Callable[..., AgentResult]
+    session_id: str | None = None
+    tries: int = 0
+
+    def run(self, prompt: str) -> _Version:
+        """Have the agent do what the prompt asks, until the tests pass."""
+        for attempt in range(1, RETRIES + 2):
+            budget, seconds = self.limits.left(f"before the tests passed. The unfinished change is in {self.space.repo}")
+            self.tries += 1
+            log.info("%s: Claude is working (try %d of %d)", self.ticket_key, attempt, RETRIES + 1)
+            coded = self.coder(prompt, self.sandbox, self.space.state, self.model, budget, seconds, self.session_id)
+            self.limits.spent += coded.cost_usd
+            self.session_id = coded.session_id
+            if not coded.ok:
+                raise WorkError(f"Claude stopped: {coded.text}. Any unfinished change is in {self.space.repo}")
+
+            # Staged before the tests run, so files the tests write are not committed.
+            self.space.git("add", "--all")
+            if _embeds_repository(self.space):
+                raise WorkError(f"the change contains a git repository of its own. It is in {self.space.repo}")
+            tree = self.space.git("write-tree")
+            if tree == self.space.git("rev-parse", f"{self.base}^{{tree}}"):
+                raise WorkError(f"Claude changed nothing. It said:\n\n{coded.text}")
+            log.info("%s: running the tests", self.ticket_key)
+            tests = self.sandbox.run(self.test, TEST_TIMEOUT)
+            if tests.ok:
+                return _Version(tree, coded.text)
+            log.info("%s: the tests failed", self.ticket_key)
+            prompt = _retry_prompt(self.test, tests.output)
+        raise WorkError(f"the tests still fail after {attempt} tries. The change is in {self.space.repo}\n\n{tests.output}")
+
+
+def _review(task: StoredTask, version: _Version, coding: _Coding, reviewer, earlier) -> Review:
+    budget, seconds = coding.limits.left("before the change was reviewed")
+    diff = coding.space.git(*DIFF, coding.base, version.tree)
+    review = reviewer(task, diff, coding.sandbox, coding.space.state, coding.model, budget, seconds, earlier)
+    coding.limits.spent += review.cost_usd
+    return review
+
+
+def _review_notes(review: Review | None, fixes: int, problem: str | None, enabled: bool) -> str:
+    """What the review came to, as Markdown for the ticket's author."""
+    if not enabled:
+        return ""
+    lines = ["**Code review**", ""]
+    if review is None or review.error:
+        lines.append(f"This version was not reviewed: {problem or (review.error if review else 'unknown')}")
+    elif review.blocking:
+        lines.append("The reviewer still sees these problems. Look at them before you merge:")
+        lines += ["", *(f"- {finding}" for finding in review.blocking)]
+        if problem:
+            lines += ["", f"They were not fixed: {problem}"]
+    else:
+        lines.append("The reviewer found no blocking problems" + (f", after {fixes} {'round' if fixes == 1 else 'rounds'} of fixes." if fixes else "."))
+    minor = [finding for finding in review.findings if not finding.blocking] if review else []
+    if minor:
+        lines += ["", "Smaller points, left as they are:", "", *(f"- {finding}" for finding in minor)]
+    return "\n".join(lines)
 
 
 def _planned_task(ticket_key: str, store: Store) -> StoredTask:
@@ -268,4 +366,15 @@ def _retry_prompt(test_command: str, output: str) -> str:
     return (
         f"The tests fail with your change. This is the end of the output of `{test_command}`:\n\n"
         f"<output>\n{output}\n</output>\n\nFix the change, then end with the full message in two parts again."
+    )
+
+
+def _fix_prompt(review: Review) -> str:
+    findings = "\n".join(f"- {finding}" for finding in review.blocking)
+    return (
+        "The tests pass. Someone reviewed your change and found these problems:\n\n"
+        f"<findings>\n{findings}\n</findings>\n\n"
+        "Check each one. Fix it where the reviewer is right, with a test where that makes sense. Where the reviewer is "
+        "wrong, leave the code as it is and say why. Then end with the full message in two parts again, for the whole "
+        "change. The review is not public, so mention it only in the second part."
     )

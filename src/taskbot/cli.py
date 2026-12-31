@@ -13,8 +13,8 @@ from pathlib import Path
 
 import anthropic
 
+from .agent import AgentError, require_sdk
 from .config import ENV_FILE, Column, Config, ConfigError, load_config, load_env_file
-from .coder import CoderError, require_sdk
 from .github import GitHubClient, GitHubError
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
@@ -103,12 +103,14 @@ def work_on(ticket_key: str, config: Config, fresh: bool) -> int:
     try:
         require_sdk()
         result = work(ticket_key, config, store, fresh=fresh)
-    except (WorkError, CoderError, SandboxError) as error:
+    except (WorkError, AgentError, SandboxError) as error:
         print(f"{ticket_key}: {error}", file=sys.stderr)
         return 1
     finally:
         store.close()
     print(f"\n{result.diff}\n\n{result.summary}\n\n{result.diff_stat}\n")
+    if result.review:
+        print(f"{result.review}\n")
     print(f"Tests pass. Tries: {result.tries}. Estimated cost: ${result.cost_usd:.2f}.")
     print(f"Commit {result.commit} on branch {result.branch} in {result.folder}")
     print(f"Nothing was pushed, and the ticket was not changed. To open a pull request: taskbot submit {ticket_key}")
