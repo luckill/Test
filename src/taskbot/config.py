@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Mapping, MutableMapping
@@ -50,6 +50,9 @@ DEFAULT_ISSUE_TYPES = {
     "subtask": TaskType.CHORE,
 }
 
+# Outside the folders that iCloud syncs.
+DEFAULT_WORK_FOLDER = Path.home() / ".taskbot" / "work"
+
 ENV_FILE = ".env"  # looked for next to the config file
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -69,6 +72,15 @@ class WebhookConfig:
 
 
 @dataclass(frozen=True)
+class RepoConfig:
+    """How to work in a repository. `test` and `setup` are shell commands run in a fresh clone."""
+
+    test: str
+    setup: str | None = None  # run once, with internet access, to install what the tests need
+    localhost: bool = False  # whether the tests need servers on this computer
+
+
+@dataclass(frozen=True)
 class Config:
     jira_base_url: str
     jira_email: str
@@ -79,7 +91,13 @@ class Config:
     issue_types: Mapping[str, TaskType]  # lower-case Jira work type -> task type
     database_path: Path
     webhook: WebhookConfig | None
-    model: str = DEFAULT_MODEL  # the Claude model that reads tickets and writes plans
+    model: str = DEFAULT_MODEL  # the Claude model that reads tickets, writes plans and writes code
+    repos: Mapping[str, RepoConfig] = field(default_factory=dict)  # GitHub "owner/name" -> its commands
+    work_folder: Path = DEFAULT_WORK_FOLDER
+    github_token: str | None = field(default=None, repr=False)  # for pushing branches and opening pull requests
+    max_minutes: float = 30  # for the agent's work on one ticket
+    max_cost_usd: float = 5  # the same, as Claude Code estimates it
+    review_rounds: int = 2  # how often review findings go back to be fixed; 0 turns the review off
 
     def task_type(self, issue_type: str) -> TaskType | None:
         return self.issue_types.get(issue_type.casefold())
@@ -167,6 +185,31 @@ def load_config(path: str | Path, env: Mapping[str, str] | None = None) -> Confi
             secret=env.get("JIRA_WEBHOOK_SECRET") or None,
         )
 
+    repos = {}
+    for name, section in _table(data, "repos").items():
+        if not _REPO.fullmatch(name):
+            raise ConfigError(f'repos: {name!r} is not a repo in owner/name form. Quote it: [repos."owner/name"]')
+        section = _table(data["repos"], name)
+        test, setup = section.get("test"), section.get("setup")
+        if not isinstance(test, str) or not test.strip():
+            raise ConfigError(f'repos."{name}": set test to the command that runs the tests')
+        if setup is not None and not isinstance(setup, str):
+            raise ConfigError(f'repos."{name}": setup must be a command')
+        localhost = section.get("localhost", False)
+        if not isinstance(localhost, bool):
+            raise ConfigError(f'repos."{name}": localhost must be true or false')
+        repos[name] = RepoConfig(test=test, setup=setup or None, localhost=localhost)
+
+    work = _table(data, "work")
+    limits = {name: work.get(name, default) for name, default in (("max_minutes", 30), ("max_cost_usd", 5))}
+    for name, value in limits.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float("inf"):
+            raise ConfigError(f"work.{name} must be a number above 0")
+
+    review_rounds = work.get("review_rounds", 2)
+    if isinstance(review_rounds, bool) or not isinstance(review_rounds, int) or review_rounds < 0:
+        raise ConfigError("work.review_rounds must be a whole number, 0 or more")
+
     missing = [name for name in ("JIRA_EMAIL", "JIRA_API_TOKEN") if not env.get(name)]
     if missing:
         raise ConfigError(f"set the environment variable(s) {', '.join(missing)}")
@@ -183,6 +226,11 @@ def load_config(path: str | Path, env: Mapping[str, str] | None = None) -> Confi
         database_path=database if database.is_absolute() else path.parent / database,
         webhook=webhook,
         model=str(_table(data, "agent").get("model", DEFAULT_MODEL)),
+        repos=repos,
+        github_token=env.get("GITHUB_TOKEN") or None,
+        work_folder=path.parent / Path(str(work.get("folder", DEFAULT_WORK_FOLDER))).expanduser(),
+        review_rounds=review_rounds,
+        **limits,
     )
 
 

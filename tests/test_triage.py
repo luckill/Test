@@ -140,7 +140,7 @@ def test_complete_story_gets_a_plan_moves_to_in_progress_and_starts(world):
 
     assert world.site.comment_texts("PAY-1") == [
         "Task received",
-        f"**Technical plan**\n\n{PLAN}\n\nStarting work now.",
+        f"**Technical plan**\n\n{PLAN}\n\nThis is ready to be worked on. The code has not been started yet.",
     ]
     assert world.status() == "In progress"
     assert world.task().status is TaskStatus.IN_PROGRESS
@@ -258,7 +258,7 @@ def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
         "\n**Out of scope**\n\n- Partial refunds.\n"
         "\n**Assumptions**\n\n- Refunds are issued for the full amount.\n"
         f"\n**Technical plan**\n\n{PLAN}\n\n"
-        "To approve this, move the ticket back to **Ready for agent** and I will start. To change "
+        "To approve this, move the ticket back to **Ready for agent**. To change "
         "it, first write the story and acceptance criteria you want in the ticket's description, "
         "not in a comment, then move the ticket back."
     )

@@ -184,9 +184,9 @@ it to "Needs info" and does not retry on its own. A failed call to Jira or to
 the Claude API is retried on the next poll, without asking the model again or
 posting a comment twice.
 
-"Starts work" currently means the task is marked `in_progress` and
-`start_work` in `taskbot/triage.py` is called. That function is the place for
-the implementation step, which does not exist yet.
+"Starts work" currently means the task is marked `in_progress`. The code is
+written when you run [`taskbot work`](#writing-the-code). `start_work` in
+`taskbot/triage.py` is the place to start that automatically.
 
 The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 
@@ -194,6 +194,97 @@ The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 [agent]
 model = "claude-haiku-5-5"
 ```
+
+## Writing the code
+
+`taskbot work` implements one ticket that is `in_progress` with a plan, and
+shows you the change. It works on this computer only: it pushes nothing and
+does not touch the ticket. It needs macOS, for the sandbox.
+
+Install the Claude Agent SDK, and tell taskbot how to test the repo in
+`config.toml`:
+
+```sh
+.venv/bin/pip install -e '.[work]'
+```
+
+```toml
+[repos."your-org/payments"]
+setup = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'"
+test = ".venv/bin/python -m pytest"
+```
+
+```sh
+.venv/bin/taskbot work PAY-123
+.venv/bin/taskbot work PAY-123 --fresh   # delete the earlier try and start again
+```
+
+1. **Clone** (`taskbot/work.py`). The repo is cloned to `~/.taskbot/work/PAY-123`
+   with your own git sign-in, on a new branch `taskbot/PAY-123`.
+2. **Baseline.** `setup` and then `test` are run. If the tests already fail,
+   it stops there, before the model is asked anything.
+3. **Code** (`taskbot/coder.py`). Claude gets the task and the plan and edits
+   the clone.
+4. **Test.** taskbot runs `test` itself. If it fails, Claude sees the output and
+   gets two more tries.
+5. **Review** (`taskbot/review.py`). A second Claude, which has not seen the
+   first one's conversation, reads the change and the code around it. It can run
+   commands but cannot edit the clone. Blocking problems go back to the first
+   one, and the tests and the review run again, for up to two rounds of fixes.
+   Set `review_rounds` under `[work]` to change that, or to 0 for no review.
+6. **Commit.** The change is committed to the branch and printed. If anything
+   went wrong, the unfinished change is left in the folder. If only a review or
+   its fixes went wrong, the last version that passed the tests is committed.
+
+What the reviewer still sees, and its smaller points, are printed and later go on
+the ticket. They do not stop you from submitting.
+
+One ticket may take 30 minutes and $5 of Claude's time, the review included, unless `[work]` says
+otherwise. The cost is Claude Code's own estimate at list prices, so the limit
+can be passed by a little.
+
+**What is kept out of reach.** Claude's file tools only work inside the clone.
+Every command, the tests included, runs in the macOS sandbox
+(`taskbot/sandbox.py`): it can write only to the ticket's folder, cannot read
+your home folder, has no internet access and sees none of the service's
+secrets. `setup` is the exception that has internet access, and it runs before
+Claude has changed anything. If the repo's tests need servers on this computer,
+set `localhost = true` for the repo. Its commands can then reach every local
+server, so use it only when needed. Once you run the changed code
+yourself, none of this applies, so read the diff first.
+
+## Opening the pull request
+
+Once you have read the change that `taskbot work` made, hand it over:
+
+```sh
+.venv/bin/taskbot submit PAY-123
+```
+
+This pushes the branch, opens a pull request against the default branch, posts
+the link and Claude's summary on the ticket and moves the ticket to "In review"
+(`taskbot/submit.py`). It never merges. If a step fails, run it again: what
+already happened is not repeated.
+
+It needs `GITHUB_TOKEN`, in the environment or in `.env`. Either kind of token
+works:
+
+- **Fine-grained:** read and write access to Contents and Pull requests, for
+  the mapped repos.
+- **Classic:** the `public_repo` scope for public repos, or `repo` for private
+  ones. Changing files in `.github/workflows` also takes `workflow`.
+
+`taskbot check` says whether the token can push to each mapped repo. The token
+is never given to Claude or to the repo's commands. It could push to the
+default branch too, so protect that branch on GitHub.
+
+The pull request names the ticket's key and carries only text that Claude was
+told to write for the public. The ticket's own text is not copied into it. If
+the repo is public, still read the title and description that `taskbot work`
+prints before you submit.
+
+If you hand the same ticket over again after more work, its pull request is
+updated. A branch that has commits from someone else is left alone.
 
 ## For later phases
 

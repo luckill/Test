@@ -76,7 +76,7 @@ def test_credentials_are_read_from_the_env_file_beside_the_config(tmp_path, monk
     monkeypatch.setenv("JIRA_EMAIL", "")
     monkeypatch.setenv("JIRA_API_TOKEN", "")
     seen = []
-    monkeypatch.setattr(cli, "check", lambda config, jira: seen.append(config) or True)
+    monkeypatch.setattr(cli, "check", lambda config, jira, github: seen.append(config) or True)
 
     assert cli.main(["--config", str(tmp_path / "config.toml"), "check"]) == 0
     assert (seen[0].jira_email, seen[0].jira_api_token) == ("bot@example.com", "from-file")
