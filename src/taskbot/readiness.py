@@ -16,7 +16,7 @@ import anthropic
 from pydantic import BaseModel, ValidationError
 
 from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, require_complete
-from .task import Task
+from .task import Task, TaskType
 
 SYSTEM_PROMPT = """\
 You check whether a software task is specified well enough for a coding agent \
@@ -44,8 +44,14 @@ means before relying on it. Vague, ambiguous and self-contradictory text is \
 unclear.
 
 A story is present when it says what should change and gives enough context \
-to know when the change applies. For a bug, that includes what happens now \
-and what should happen instead. The out-of-scope list and the pointers are \
+to know when the change applies. What it needs depends on the task type:
+- bug: what goes wrong, and steps to reproduce it. If either is not there, the \
+story is unclear, and the question asks only for what is not there. What should \
+happen instead is needed only when it is not obvious from the problem.
+- chore: what should change, and why. Do not ask for steps to reproduce.
+- feature: what is wanted, and enough context to build it.
+A bug or a chore needs no user story and no acceptance criteria, so never ask \
+for them. The out-of-scope list and the pointers are \
 optional. Pointers are hints such as file paths, symbols and links, and a \
 pointer is unclear when you cannot tell what it refers to.
 
@@ -67,6 +73,12 @@ nothing needs asking."""
 
 _NO_STORY = "What should change, and why?"
 _NO_CRITERIA = "What must be true for this to count as done? Please list acceptance criteria that could each be checked by a test."
+
+# What stands in for acceptance criteria when a bug or a chore has none.
+_DONE_WHEN = {
+    TaskType.BUG: "(none given: done when the steps to reproduce no longer show the problem and a test covers it)",
+    TaskType.CHORE: "(none given: done when the change in the story is made and nothing else behaves differently)",
+}
 
 
 class FieldStatus(StrEnum):
@@ -97,16 +109,17 @@ class Readiness:
     out_of_scope: FieldCheck
     pointers: FieldCheck
     criteria: tuple[CriterionCheck, ...]  # one per acceptance criterion, in order
+    criteria_required: bool = True  # False for bugs and chores, which can start without any
 
     @property
     def ready(self) -> bool:
         """True when the agent can start without asking anything.
 
-        The story and the acceptance criteria must be present. Out of scope
-        and pointers are optional, so they may be missing, but not unclear.
+        The story must be present, and so must a feature's acceptance criteria.
+        The rest is optional, so it may be missing, but not unclear.
         """
-        required = (self.story, self.acceptance_criteria)
-        optional = (self.out_of_scope, self.pointers)
+        required, optional = [self.story], [self.out_of_scope, self.pointers]
+        (required if self.criteria_required else optional).append(self.acceptance_criteria)
         return all(check.status is FieldStatus.PRESENT for check in required) and all(
             check.status is not FieldStatus.UNCLEAR for check in optional
         )
@@ -189,7 +202,7 @@ def render_task(task: Task) -> str:
     return (
         f"Task type: {task.type}\n\n"
         f"<story>\n{task.story.strip() or '(empty)'}\n</story>\n\n"
-        f"<acceptance_criteria>\n{criteria or '(none)'}\n</acceptance_criteria>\n\n"
+        f"<acceptance_criteria>\n{criteria or _DONE_WHEN.get(task.type, '(none)')}\n</acceptance_criteria>\n\n"
         f"<out_of_scope>\n{out_of_scope or '(none)'}\n</out_of_scope>\n\n"
         f"<pointers>\n{pointers or '(none)'}\n</pointers>"
     )
@@ -219,6 +232,7 @@ def _readiness(task: Task, verdict: _Verdict) -> Readiness:
         out_of_scope=_field(verdict.out_of_scope, empty=not task.out_of_scope),
         pointers=_field(verdict.pointers, empty=not task.pointers),
         criteria=criteria,
+        criteria_required=task.type is TaskType.FEATURE,
     )
 
 

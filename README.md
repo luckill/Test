@@ -6,7 +6,7 @@ each one is ready to start.
 When a ticket is dragged to **Ready for agent**, the service stores one task
 record for it and comments "Task received". It then reads the story: a complete
 story gets a technical plan and moves to "In progress", a story with gaps gets
-questions and moves to "Needs info", and a ticket with no acceptance criteria
+questions and moves to "Needs info", and a feature with no acceptance criteria
 gets a drafted story and plan and waits in "Plan review" for approval.
 
 ## How it works
@@ -141,9 +141,9 @@ It needs a Claude API key in `ANTHROPIC_API_KEY`.
    well" fails. Every gap comes with a question for the ticket's author.
 2. **Classification.** The story is `complete` when the story and the
    acceptance criteria are present, every criterion is testable and neither
-   optional field is unclear. It is `none` when the ticket has no acceptance
+   optional field is unclear. It is `none` when a feature has no acceptance
    criteria at all, however clear its story is. Anything in between is
-   `partial`.
+   `partial`. Bugs and chores have [their own rule](#bugs-and-chores).
 3. **Path.**
 
 | Story | What the service does |
@@ -156,8 +156,24 @@ Moving a ticket back to "Ready for agent" is a new hand-off, so the check
 runs again. Write the story and the acceptance criteria in the ticket's
 description, under the headings in `templates/story.md`. Acceptance criteria
 are only read from there. Replies in the comments are passed to the model as
-background, so criteria listed in a comment do not count as given and the
-service drafts its own.
+background, so criteria listed in a comment do not count as given, and for a
+feature the service drafts its own.
+
+### Bugs and chores
+
+Bugs and chores need no user story and no acceptance criteria, and never get a
+draft.
+
+| Type | What the description must say | Without acceptance criteria, it is done when |
+| --- | --- | --- |
+| Bug | What goes wrong, and steps to reproduce it | The steps no longer show the problem and a test covers it |
+| Chore | What should change, and why | The change is made and nothing else behaves differently |
+
+With that, the ticket gets a plan and moves straight to "In progress", with no
+approval step. Without it, the service asks only for what is missing and moves
+the ticket to "Needs info". Acceptance criteria that are given are still
+checked. Jira's "Task" and "Sub-task" count as chores unless
+`[jira.issue_types]` says otherwise.
 
 ### Approving a draft
 
@@ -174,7 +190,7 @@ Any comment written after the draft counts as a reply, including one that
 only says the draft looks good. To approve, move the ticket without
 commenting.
 
-A ticket with no acceptance criteria that does not say what is wanted either,
+A feature with no acceptance criteria that does not say what is wanted either,
 such as one whose only text is the title "Do the thing", leaves nothing to
 draft from. It is asked what should change and moves to "Needs info". The
 draft is written once that is answered.
