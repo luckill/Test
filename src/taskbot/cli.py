@@ -21,6 +21,7 @@ from .history import runs_report, ticket_report
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
 from .lock import try_lock
+from .merged import follow_pull_requests
 from .sandbox import SandboxError
 from .store import Store, StoredTask
 from .submit import submit
@@ -33,12 +34,14 @@ log = logging.getLogger("taskbot")
 
 
 def run(
-    config: Config, jira: JiraClient, store: Store, once: bool = False, triage: Triage | None = None
+    config: Config, jira: JiraClient, store: Store, once: bool = False, triage: Triage | None = None,
+    github: GitHubClient | None = None,
 ) -> None:
     """Poll on a timer and, if the webhook is configured, react to deliveries.
 
     All handling happens on this thread. The webhook server only queues keys.
     Without `triage`, tickets are recorded and acknowledged but not assessed.
+    Without `github`, pull requests are not followed to their end.
     """
     signals: queue.Queue[str] = queue.Queue()
     if config.webhook and not once:
@@ -58,6 +61,8 @@ def run(
             if key is None:
                 next_poll = time.monotonic() + config.poll_interval_seconds
                 poll(jira, store, config, triage)
+                if github:
+                    follow_pull_requests(config, jira, store, github)
                 if once:
                     return
             else:
@@ -229,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
         threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
     try:
-        run(config, jira, store, once=args.once, triage=assess)
+        run(config, jira, store, once=args.once, triage=assess, github=github)
         if not problem:
             run_once(Worker(config, store, jira, github), config)
     except KeyboardInterrupt:

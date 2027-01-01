@@ -2,7 +2,8 @@
 
 Turns Jira tickets into task records for a coding agent, and decides whether
 each one is ready to start. Once a plan is ready it has Claude write the code, and
-opens a pull request for you to review.
+opens a pull request for you to review. Once you merge it, the ticket moves to
+"Done".
 
 When a ticket is dragged to **Ready for agent**, the service stores one task
 record for it and comments "Task received". It then reads the story: a complete
@@ -102,7 +103,7 @@ to move to every other, and map each status to its column.
 | --- | --- | --- |
 | Backlog | You | Not ready for the agent |
 | Ready for agent | You | Hands the ticket to the agent, or approves a plan |
-| Needs info | Agent | The story has gaps, and the questions are in the comments |
+| Needs info | Agent | The agent needs something from you. Its last comment says what |
 | Plan review | Agent | The agent drafted a story and plan and is waiting for approval |
 | In progress | Agent | Work has started |
 | In review | Agent | A pull request is open |
@@ -375,6 +376,21 @@ prints before you submit.
 
 If you hand the same ticket over again after more work, its pull request is
 updated. A branch that has commits from someone else is left alone.
+
+### After the review
+
+`taskbot run` asks GitHub on every poll about the pull requests of the tickets in
+"In review" (`taskbot/merged.py`), including those that `taskbot submit` opened:
+
+| Pull request | What happens to the ticket |
+| --- | --- |
+| Merged | It gets a comment with the link and moves to "Done". |
+| Closed without merging | It gets a comment and moves to "Needs info". |
+| Open | Nothing. |
+
+What happened while taskbot was not running is seen on its next poll. A ticket that
+you moved to another column stays there. A pull request that is opened again after it
+was closed is not followed, so move that ticket yourself.
 
 ## What was done and what it cost
 
