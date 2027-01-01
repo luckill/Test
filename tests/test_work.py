@@ -122,6 +122,30 @@ def test_the_cost_limit_covers_all_tries(tmp_path, store, remote, config):
         work("PAY-1", config, store, remote=remote, coder=Coder(answer(7), answer(42)))
 
 
+def test_tests_that_hang_are_named_as_the_cause(config, store, remote, monkeypatch):
+    run, checks = Sandbox.run, []
+
+    def hang(self, command, timeout, **options):
+        checks.append(command)
+        # The first two are the setup and the check of the code before the change.
+        return run(self, command, timeout, **options) if len(checks) <= 2 else CommandResult(None, "")
+
+    monkeypatch.setattr(Sandbox, "run", hang)
+    coder = Coder(answer(1), answer(2), answer(3))
+    with pytest.raises(WorkError, match="the tests took longer than 10 minutes"):
+        work("PAY-1", config, store, remote=remote, coder=coder)
+
+
+def test_the_reason_for_changing_nothing_leaves_out_the_pull_request(config, store, remote):
+    def coder(*_):
+        return AgentResult(True, "It cannot be done.\n\n<pull_request>\nNo change\n</pull_request>\n\nPlease decide.", "s", 0.1)
+
+    with pytest.raises(WorkError) as failure:
+        work("PAY-1", config, store, remote=remote, coder=coder)
+    assert "It cannot be done." in str(failure.value) and "Please decide." in str(failure.value)
+    assert "pull_request" not in str(failure.value) and "No change" not in str(failure.value)
+
+
 @pytest.mark.parametrize("step, message", [
     (lambda folder: None, "changed nothing"),
     (lambda folder: AgentResult(False, "error_max_budget_usd", "s", 5.0), "error_max_budget_usd"),

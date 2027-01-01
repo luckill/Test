@@ -315,16 +315,20 @@ class _Coding:
                 raise WorkError(f"the change contains a git repository of its own. It is in {self.space.repo}")
             tree = self.space.git("write-tree")
             if tree == self.space.git("rev-parse", f"{self.base}^{{tree}}"):
-                raise WorkError(f"Claude changed nothing. It said:\n\n{coded.text}")
+                raise WorkError(f"Claude changed nothing. It said:\n\n{_PULL_REQUEST.sub('', coded.text).strip()}")
             log.info("%s: running the tests", self.ticket_key)
             tests = self.sandbox.run(self.test, TEST_TIMEOUT)
             self.record.tries += 1
-            self.record.save("tests.txt", f"$ {self.test}\nexit code {tests.exit_code}\n\n{tests.output}")
+            ended, output = f"exit code {tests.exit_code}", tests.output
+            if tests.exit_code is None:
+                ended = f"stopped: the tests took longer than {TEST_TIMEOUT // 60} minutes"
+                output = f"{output}\n\n{ended}".strip()
+            self.record.save("tests.txt", f"$ {self.test}\n{ended}\n\n{tests.output}")
             if tests.ok:
                 return _Version(tree, coded.text)
             log.info("%s: the tests failed", self.ticket_key)
-            prompt = _retry_prompt(self.test, tests.output)
-        raise WorkError(f"the tests still fail after {attempt} tries. The change is in {self.space.repo}\n\n{tests.output}")
+            prompt = _retry_prompt(self.test, output)
+        raise WorkError(f"the tests still fail after {attempt} tries. The change is in {self.space.repo}\n\n{output}")
 
 
 def _review(task: StoredTask, version: _Version, coding: _Coding, reviewer, earlier) -> Review:
