@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS run_steps (
 
 # Columns added after the first version, for databases that already exist.
 _ADDED_COLUMNS = (
+    ("handoffs", "failures", "INTEGER NOT NULL DEFAULT 0"),  # how often handling it failed
     ("tasks", "draft", "TEXT"),
     ("handoffs", "reply_kind", "TEXT"),
     ("tasks", "pushed_commit", "TEXT"),
@@ -159,6 +160,7 @@ class JobState(StrEnum):
     CODING = "coding"
     SUBMITTING = "submitting"
     HOLDING = "holding"
+    STUCK = "stuck"
     FAILING = "failing"
     DONE = "done"
     HELD = "held"
@@ -320,6 +322,14 @@ class Store:
             (_now(), source, ticket_key, status_change_id),
         )
 
+    def count_failure(self, source: str, ticket_key: str, status_change_id: str) -> int:
+        """Note that handling this hand-off failed. Returns how often that has happened, or 0 if it is not recorded."""
+        key = (source, ticket_key, status_change_id)
+        where = "WHERE source = ? AND ticket_key = ? AND status_change_id = ?"
+        self._db.execute(f"UPDATE handoffs SET failures = failures + 1 {where}", key)
+        row = self._db.execute(f"SELECT failures FROM handoffs {where}", key).fetchone()
+        return row["failures"] if row else 0
+
     def save_decision(
         self,
         source: str,
@@ -446,8 +456,8 @@ class Store:
         """The oldest job that is due. One that is queued waits until triage is through with its ticket."""
         row = self._db.execute(
             "SELECT jobs.* FROM jobs JOIN tasks USING (source, ticket_key) WHERE not_before <= ?"
-            " AND (state IN (?, ?, ?) OR (state = ? AND status = ?)) ORDER BY jobs.id LIMIT 1",
-            (now, str(JobState.SUBMITTING), str(JobState.HOLDING), str(JobState.FAILING),
+            " AND (state IN (?, ?, ?, ?) OR (state = ? AND status = ?)) ORDER BY jobs.id LIMIT 1",
+            (now, str(JobState.SUBMITTING), str(JobState.HOLDING), str(JobState.STUCK), str(JobState.FAILING),
              str(JobState.QUEUED), str(TaskStatus.IN_PROGRESS)),
         ).fetchone()
         return _job(row) if row else None

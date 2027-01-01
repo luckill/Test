@@ -68,15 +68,24 @@ def run(
                 raise
 
 
-def queue_work(task: StoredTask, config: Config, store: Store, wake: threading.Event) -> None:
-    """Called when a task is ready to implement: hand it to the worker."""
+def queue_work(
+    task: StoredTask, config: Config, store: Store, jira: JiraClient, wake: threading.Event, problem: str | None = None
+) -> str | None:
+    """Called when a task is ready to implement: hand it to the worker.
+
+    Returns why it can't be coded, if it can't. `problem` is one that holds for every ticket.
+    """
     key, repo = task.task.ticket_key, task.task.repo
-    if repo not in config.repos:
-        log.warning('%s: not coded: add a [repos."%s"] section with a test command to the config file', key, repo)
-        return
-    store.add_job(task.task.source, key)
-    log.info("%s: queued for coding", key)
-    wake.set()
+    if problem is None and repo not in config.repos:
+        problem = f'there is no `[repos."{repo}"]` section with a test command in the config file'
+    if problem is None:
+        store.add_job(task.task.source, key)
+        log.info("%s: queued for coding", key)
+        wake.set()
+        return None
+    log.warning("%s: not coded: %s", key, problem)
+    # A ticket that is never to be coded misses nothing.
+    return None if config.skipped_labels(jira.get_ticket(key).labels) else problem
 
 
 def check(config: Config, jira: JiraClient, github: GitHubClient | None = None) -> bool:
@@ -210,13 +219,15 @@ def main(argv: list[str] | None = None) -> int:
     problem = why_not(config)
     if problem:
         log.warning("coding does not start by itself: %s", problem)
-        assess = partial(assess, start=start_work)
+    if config.automatic:
+        start = partial(queue_work, config=config, store=store, jira=jira, wake=wake, problem=problem)
     else:
-        assess = partial(assess, start=partial(queue_work, config=config, store=store, wake=wake))
-        if not args.once:
-            # A SQLite connection belongs to the thread that opens it.
-            make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
-            threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
+        start = start_work
+    assess = partial(assess, start=start)
+    if not problem and not args.once:
+        # A SQLite connection belongs to the thread that opens it.
+        make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
+        threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
     try:
         run(config, jira, store, once=args.once, triage=assess)
         if not problem:

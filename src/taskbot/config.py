@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Mapping, MutableMapping
+from typing import Iterable, Mapping, MutableMapping
 
 from .llm import DEFAULT_MODEL
 from .task import TaskType
@@ -105,6 +105,10 @@ class Config:
 
     def task_type(self, issue_type: str) -> TaskType | None:
         return self.issue_types.get(issue_type.casefold())
+
+    def skipped_labels(self, labels: Iterable[str]) -> set[str]:
+        """Those of a ticket's labels that keep it from being coded by itself."""
+        return {label.casefold() for label in labels} & {label.casefold() for label in self.skip_labels}
 
 
 def load_env_file(path: str | Path, env: MutableMapping[str, str] | None = None) -> None:

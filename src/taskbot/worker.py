@@ -9,6 +9,7 @@ A job goes through these states, saved in the database:
 
     queued -> coding -> submitting -> done
                      -> holding    -> held       written, but not fit to publish unread
+                        submitting -> stuck      -> failed     written, but it could not be published
            any state -> failing    -> failed     the ticket is told and moves to "Needs info"
                      -> cancelled                the ticket was moved or handed over again
 
@@ -82,7 +83,7 @@ class Worker:
                         close_interrupted(self._store, self._config, run.ticket_key)
         for job in self._store.jobs_in(JobState.CODING):
             if job.attempts >= ATTEMPTS:
-                self._fail(job, f"taskbot was stopped {job.attempts} times while it worked on this.")
+                self._fail(job, "taskbot was stopped each time while it worked on this.", attempts=job.attempts)
             else:
                 log.info("%s: coding was interrupted and will start again", job.ticket_key)
                 self._store.update_job(job.id, JobState.QUEUED, attempts=job.attempts)
@@ -97,6 +98,7 @@ class Worker:
                 JobState.QUEUED: self._code,
                 JobState.SUBMITTING: self._open_pull_request,
                 JobState.HOLDING: self._hold,
+                JobState.STUCK: self._report_stuck,
                 JobState.FAILING: self._report_failure,
             }[job.state](job)
         except _TEMPORARY as error:
@@ -105,7 +107,7 @@ class Worker:
             self._fail(job, str(error))
         except Exception as error:
             log.exception("%s: unexpected error", job.ticket_key)
-            if job.state in (JobState.HOLDING, JobState.FAILING):
+            if job.state in (JobState.HOLDING, JobState.STUCK, JobState.FAILING):
                 self._retry(job, error)
             else:
                 self._fail(job, f"unexpected error ({type(error).__name__}). The service's log has the details.")
@@ -148,11 +150,21 @@ class Worker:
         if not self._wanted(job):
             return
         self._comment(job, (
-            f"I could not finish the work on this ticket.\n\n{job.report}\n\n"
-            "Move the ticket back to **Ready for agent** to try again."
+            f"{job.report}\n\nMove the ticket back to **Ready for agent** to try again. On the computer that runs "
+            f"taskbot, `taskbot runs {job.ticket_key}` shows what was done."
         ))
         self._jira.move_ticket(job.ticket_key, Column.NEEDS_INFO)
         self._store.set_status(job.source, job.ticket_key, TaskStatus.NEEDS_INFO)
+        self._store.update_job(job.id, JobState.FAILED)
+
+    def _report_stuck(self, job: Job) -> None:
+        """Say that only the publishing failed. The ticket stays where it is, because that is where submit needs it."""
+        if not self._wanted(job):
+            return
+        self._comment(job, (
+            f"{job.report}\n\nThe code is kept. Once the cause is fixed, run `taskbot submit {job.ticket_key}` to finish "
+            "this without writing it again. To have it written again, move the ticket back to **Ready for agent**."
+        ))
         self._store.update_job(job.id, JobState.FAILED)
 
     # -- helpers -----------------------------------------------------------
@@ -162,9 +174,9 @@ class Worker:
         stored = self._store.get_task(job.source, job.ticket_key)
         ticket = self._jira.get_ticket(job.ticket_key)
         column = lambda name: ticket.status.casefold() == self._config.columns[name].casefold()
-        skipped = {label.casefold() for label in ticket.labels} & {label.casefold() for label in self._config.skip_labels}
+        skipped = self._config.skipped_labels(ticket.labels)
         # The last step of a state moves the ticket, and may have happened just before the service stopped.
-        moved = {JobState.SUBMITTING: Column.IN_REVIEW, JobState.FAILING: Column.NEEDS_INFO}.get(job.state)
+        moved = {JobState.SUBMITTING: Column.IN_REVIEW, JobState.STUCK: Column.IN_REVIEW, JobState.FAILING: Column.NEEDS_INFO}.get(job.state)
         if skipped:
             reason = f"it has the label {', '.join(sorted(skipped))}"
         elif self._store.has_newer_job(job):
@@ -202,15 +214,22 @@ class Worker:
         log.warning("%s: %s; will retry in %d seconds", job.ticket_key, str(error).partition("\n")[0], delay)
         self._store.update_job(job.id, job.state, attempts=attempts, not_before=self._now() + delay, report=job.report)
 
-    def _fail(self, job: Job, reason: str) -> None:
+    def _fail(self, job: Job, reason: str, attempts: int | None = None) -> None:
+        """Give up on the job. `attempts` is how often it was tried, if the job already counts the last one."""
         log.warning("%s: could not be finished: %s", job.ticket_key, reason)
         self._set_outcome(job, RunOutcome.FAILED, reason)
         first, _, details = reason.strip().partition("\n\n")
-        report = f"Reason: {first}"
+        attempts = attempts or job.attempts + 1
+        after = f", after {attempts} attempts" if attempts > 1 else ""
+        written = job.state is JobState.SUBMITTING
+        report = (
+            f"The code is written and the tests pass, but I could not hand it over for review{after}." if written
+            else f"I could not finish writing the code for this ticket{after}."
+        ) + f"\n\nReason: {first}"
         if details:
             fence = "`" * 8  # longer than any the details are likely to have
             report += f"\n\n{fence}\n{details[-REASON_LIMIT:]}\n{fence}"
-        self._store.update_job(job.id, JobState.FAILING, report=report)
+        self._store.update_job(job.id, JobState.STUCK if written else JobState.FAILING, report=report)
 
     def _keep_earlier_work(self, job: Job) -> None:
         """Move the ticket's folder aside, because someone may have worked in it.

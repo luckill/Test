@@ -163,6 +163,15 @@ def failure_comment(error: Exception) -> str:
     )
 
 
+def not_started_comment(ticket_key: str, reason: str) -> str:
+    return (
+        f"The plan is ready, but I can't start coding.\n\nReason: {reason}\n\n"
+        "Once that is fixed and taskbot is restarted, move the ticket back to **Ready for agent**. I will plan it "
+        f"again and start. To keep this plan, run `taskbot work {ticket_key}` and then `taskbot submit {ticket_key}` "
+        "instead."
+    )
+
+
 def start_work(task: StoredTask) -> None:
     """Called when a task is ready to implement and coding does not start by itself. See `queue_work` in cli.py."""
     log.info("%s: ready to implement in %s; run: taskbot work %s", task.task.ticket_key, task.task.repo, task.task.ticket_key)
@@ -176,13 +185,16 @@ def triage(
     store: Store,
     claude: anthropic.Anthropic,
     model: str = DEFAULT_MODEL,
-    start: Callable[[StoredTask], None] = start_work,
+    start: Callable[[StoredTask], str | None] = start_work,
 ) -> Classification | None:
     """Answer a hand-off and carry the answer out.
 
     Returns the story's classification, or None when the story was not
     assessed: the model gave no usable answer, or the hand-off approved a
     draft.
+
+    `start` is called with a task that is ready to implement. If something in
+    the setup keeps it from being coded, it returns what, and the ticket is told.
 
     The decision is saved before anything is done on the ticket, and each
     step is skipped if it already happened, so a run that fails part-way is
@@ -213,7 +225,10 @@ def triage(
         store.record_comment(*key, kind, jira.post_comment(task.ticket_key, reply))
     jira.move_ticket(task.ticket_key, column)
     if kind in _STARTS_WORK:
-        start(store.get_task(task.source, task.ticket_key))
+        obstacle = start(store.get_task(task.source, task.ticket_key))
+        if obstacle and not store.has_comment(*key, "not_started"):
+            text = not_started_comment(task.ticket_key, obstacle)
+            store.record_comment(*key, "not_started", jira.post_comment(task.ticket_key, text))
     store.mark_triaged(*key, status)
     log.info("%s: story is %s; answered with %s", task.ticket_key, classification or "not assessed", kind)
     return classification

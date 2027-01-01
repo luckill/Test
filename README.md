@@ -220,7 +220,8 @@ draft is written once that is answered.
 If the model gives no usable answer, the service says so on the ticket, moves
 it to "Needs info" and does not retry on its own. A failed call to Jira or to
 the Claude API is retried on the next poll, without asking the model again or
-posting a comment twice.
+posting a comment twice. After three failures the ticket gets one comment with the
+reason, and the retries go on.
 
 "Starts work" means the task is marked `in_progress` and queued for
 [coding](#automatic-coding).
@@ -242,12 +243,15 @@ It does what [`taskbot work`](#writing-the-code) and then
 [`taskbot submit`](#opening-the-pull-request) do, so it needs what they need:
 macOS, the Claude Agent SDK, `GITHUB_TOKEN` and a `[repos]` section for the repo.
 `taskbot check` says whether it can start. Without them, tickets are still
-planned, and you can run the two commands yourself.
+planned, a comment on the ticket says what is missing, and you can run the two
+commands yourself. There is no comment if you turned automatic coding off, or if the
+ticket has one of the `skip_labels`.
 
 | How it ends | What happens to the ticket |
 | --- | --- |
 | The tests pass and the reviewer has no blocking problems | The pull request is opened and the ticket moves to "In review". |
 | The tests pass, but blocking problems are left or the review failed | No pull request. The ticket gets the summary and the review and stays in "In progress". Run `taskbot submit` to open it anyway. |
+| The tests pass, but the pull request could not be opened | The ticket gets the reason and stays in "In progress". Run `taskbot submit` once the cause is fixed. Nothing is written again. |
 | The code could not be finished | The ticket gets the reason and moves to "Needs info". |
 
 - **Only new plans.** A ticket is queued when its plan is made. Tickets that

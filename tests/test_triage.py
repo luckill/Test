@@ -503,6 +503,54 @@ def test_a_jira_failure_is_finished_later_without_asking_or_posting_twice(world,
     assert world.started == ["PAY-1"]
 
 
+def test_a_planning_failure_that_goes_on_is_told_once_and_still_retried(world):
+    world.claude.verdict = verdict([True, True])
+    world.claude.fail_next = [500] * 5
+    world.hand_over()
+    world.poll()
+    assert world.site.comment_texts("PAY-1") == ["Task received"]
+    for _ in range(3):
+        world.poll()
+    received, told = world.site.comment_texts("PAY-1")
+    assert "not been able to plan this ticket yet, after 3 attempts" in told
+    assert "Claude answered with an error (500)" in told and "simulated failure" not in told
+    assert world.status() == "Ready for agent"
+
+    world.poll()
+    assert world.status() == "In progress" and world.started == ["PAY-1"]
+    assert len(world.site.comments("PAY-1")) == 3  # the plan
+
+    # Another hand-off starts to count again.
+    world.claude.fail_next = [500] * 2
+    world.hand_over()
+    world.poll()
+    assert len(world.site.comments("PAY-1")) == 3
+
+
+def test_a_change_jira_keeps_refusing_is_told_too(world):
+    world.claude.verdict = verdict([True, True])
+    real = world.jira._transport
+    refuse = lambda m, url, h, b: (403, {}, b"no permission") if url.endswith("/transitions") else real(m, url, h, b)
+    world.jira._transport = refuse
+    world.hand_over()
+    for _ in range(4):
+        world.poll()
+    told = world.site.comment_texts("PAY-1")
+    assert len(told) == 3 and "Jira did not accept a change" in told[-1] and "no permission" in told[-1]
+
+
+def test_a_failure_that_cannot_be_told_is_told_later(world):
+    world.claude.verdict = verdict([True, True])
+    world.claude.fail_next = [500] * 4
+    world.hand_over()
+    world.poll()
+    world.fail_jira_once("POST", "/comment")
+    world.poll()
+    assert len(world.site.comments("PAY-1")) == 1
+    world.poll()
+    assert "after 4 attempts" in world.site.comment_texts("PAY-1")[-1]
+
+
 # -- bugs and chores --------------------------------------------------------
 
 @pytest.mark.parametrize("issue_type, done_when", [
