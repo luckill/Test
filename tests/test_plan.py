@@ -1,6 +1,9 @@
 import json
 
+import anthropic
+import httpx2
 import pytest
+from anthropic import DefaultHttpxClient
 
 from helpers import FakeClaude
 from taskbot.llm import ModelError
@@ -44,3 +47,13 @@ def test_no_plan_is_an_error():
     refusing.refuse = True
     with pytest.raises(ModelError, match=r"declined the request \(cyber\)"):
         write_plan(TASK, refusing.client)
+
+
+def test_an_endpoint_that_leaves_out_the_usage_still_gets_a_plan():
+    message = {"type": "message", "role": "assistant", "stop_reason": "end_turn",
+               "content": [{"type": "text", "text": "Do it."}]}
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=message))
+    client = anthropic.Anthropic(api_key="test", http_client=DefaultHttpxClient(transport=transport))
+    used = []
+    assert write_plan(TASK, client, "my-own-model", lambda *args: used.append(args)) == "Do it."
+    assert used == [("my-own-model", {})]

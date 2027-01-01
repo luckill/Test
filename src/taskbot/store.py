@@ -506,14 +506,19 @@ class Store:
             (run_id, source, ticket_key, str(kind), model, _now()),
         ).lastrowid
 
-    def finish_step(self, step_id: int, spend: Spend, *, approximate: bool = False) -> None:
+    def finish_step(self, step_id: int, spend: Spend, *, model: str | None = None, approximate: bool = False) -> None:
+        """Record what a step used. `model` is the one that answered, if that is not the one that was asked."""
         usage = spend.usage
         self._db.execute(
             "UPDATE run_steps SET ended_at = ?, calls = ?, input = ?, output = ?, cache_read = ?, cache_write_5m = ?,"
-            " cache_write_1h = ?, cost_usd = ?, approximate = ? WHERE id = ?",
+            " cache_write_1h = ?, cost_usd = ?, approximate = ?, model = COALESCE(?, model) WHERE id = ?",
             (_now(), spend.calls, usage.input, usage.output, usage.cache_read, usage.cache_write_5m,
-             usage.cache_write_1h, spend.cost_usd, int(approximate), step_id),
+             usage.cache_write_1h, spend.cost_usd, int(approximate), model, step_id),
         )
+
+    def drop_step(self, step_id: int) -> None:
+        """Forget a step in which Claude was never reached."""
+        self._db.execute("DELETE FROM run_steps WHERE id = ?", (step_id,))
 
     def list_steps(self, ticket_key: str | None = None) -> list[Step]:
         """The steps in the order they were taken, with those that belong to no run."""

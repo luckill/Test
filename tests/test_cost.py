@@ -33,6 +33,7 @@ def test_a_long_prompt_costs_more_where_the_model_says_so():
 def test_an_unknown_model_has_tokens_but_no_cost():
     spend = call_spend("my-own-model", {"input_tokens": 7, "output_tokens": 3})
     assert spend == Spend(1, Usage(input=7, output=3), None)
+    assert call_spend("claude-opus-5-5", {}).cost_usd is None  # the endpoint did not say
     known = call_spend("claude-opus-5-5", {"input_tokens": 1, "output_tokens": 1})
     assert (spend + known).cost_usd is None and (spend + known).calls == 2
 

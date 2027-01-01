@@ -207,3 +207,10 @@ def test_a_step_with_an_unknown_price_keeps_its_tokens(store):
     step = store.start_step("jira", "PAY-1", StepKind.PLAN, "my-own-model")
     store.finish_step(step, Spend(1, Usage(output=6), None))
     assert store.list_steps()[0].spend == Spend(1, Usage(output=6), None)
+
+
+def test_a_step_remembers_which_model_answered(store):
+    step = store.start_step("jira", "PAY-1", StepKind.PLAN, "claude-opus-5-5")
+    store.finish_step(step, Spend(1), model="claude-opus-4-8")
+    store.drop_step(store.start_step("jira", "PAY-1", StepKind.PLAN, "claude-opus-5-5"))
+    assert [step.model for step in store.list_steps()] == ["claude-opus-4-8"]

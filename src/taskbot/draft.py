@@ -9,7 +9,7 @@ from __future__ import annotations
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, require_complete
+from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, OnUsage, require_complete, send
 from .readiness import render_task
 from .task import Draft, Task
 
@@ -69,6 +69,7 @@ def write_draft(
     task: Task,
     client: anthropic.Anthropic | None = None,
     model: str = DEFAULT_MODEL,
+    on_usage: OnUsage | None = None,
 ) -> Draft:
     """Ask the model for a story, acceptance criteria, scope limits and assumptions.
 
@@ -78,7 +79,9 @@ def write_draft(
     """
     client = client or anthropic.Anthropic()
     try:
-        response = client.beta.messages.parse(
+        response = send(
+            client.beta.messages.with_raw_response.parse,
+            on_usage,
             model=model,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,

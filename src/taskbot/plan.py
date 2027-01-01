@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import anthropic
 
-from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, require_complete
+from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, OnUsage, require_complete, send
 from .readiness import render_task
 from .task import Task
 
@@ -41,6 +41,7 @@ def write_plan(
     task: Task,
     client: anthropic.Anthropic | None = None,
     model: str = DEFAULT_MODEL,
+    on_usage: OnUsage | None = None,
 ) -> str:
     """Ask the model for a technical plan, as Markdown.
 
@@ -48,7 +49,9 @@ def write_plan(
     nothing. Errors from the API itself are raised unchanged.
     """
     client = client or anthropic.Anthropic()
-    response = client.beta.messages.create(
+    response = send(
+        client.beta.messages.with_raw_response.create,
+        on_usage,
         model=model,
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,

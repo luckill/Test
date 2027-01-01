@@ -15,7 +15,7 @@ from typing import Literal
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, require_complete
+from .llm import DEFAULT_MODEL, MAX_TOKENS, REFUSAL_FALLBACK, ModelError, OnUsage, require_complete, send
 from .task import Task, TaskType
 
 SYSTEM_PROMPT = """\
@@ -159,6 +159,7 @@ def check_readiness(
     task: Task,
     client: anthropic.Anthropic | None = None,
     model: str = DEFAULT_MODEL,
+    on_usage: OnUsage | None = None,
 ) -> Readiness:
     """Ask the model whether `task` is ready, and return its verdicts.
 
@@ -169,7 +170,9 @@ def check_readiness(
     """
     client = client or anthropic.Anthropic()
     try:
-        response = client.beta.messages.parse(
+        response = send(
+            client.beta.messages.with_raw_response.parse,
+            on_usage,
             model=model,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,

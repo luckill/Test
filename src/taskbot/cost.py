@@ -101,7 +101,8 @@ def call_cost(model: str, usage: Usage) -> float | None:
 def call_spend(model: str, api_usage: Any) -> Spend:
     """What one model call used, from the `usage` of its response, as an object or as JSON."""
     usage = _usage(api_usage)
-    return Spend(1, usage, call_cost(model, usage))
+    # Every call uses tokens, so none at all means that they were not reported.
+    return Spend(1, usage, call_cost(model, usage) if usage != Usage() else None)
 
 
 def session_spend(files: Iterable[Path]) -> Spend:
