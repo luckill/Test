@@ -11,7 +11,7 @@ from taskbot import cli
 from taskbot.config import RepoConfig
 from taskbot.intake import poll
 from taskbot.lock import try_lock
-from taskbot.store import JobState, Store
+from taskbot.store import JobState, RunOutcome, Store
 from taskbot.task import TaskStatus
 from taskbot.triage import triage
 from taskbot.work import Finished, TemporaryError, WorkError, Workspace, finished_file
@@ -38,11 +38,13 @@ class World:
         self.worker = Worker(self.config, self.store, self.jira, None,
                              work=self.work, submit=self.submit, now=lambda: self.clock)
 
-    def work(self, key, config, store, fresh):
+    def work(self, key, config, store, fresh, job_id):
         self.coded.append(key)
         space = Workspace(config.work_folder / key)
         space.root.mkdir(parents=True, exist_ok=True)
+        run = store.start_run("jira", key, job_id)
         self._next(self.code_steps)
+        store.finish_run(run, RunOutcome.CODED)
         Finished("b", "main", "abc", "T", "D", "What I did.", "true", "**Code review**\n\nStill wrong.").save(space)
         return SimpleNamespace(commit="abc", cost_usd=1.0, review_passed=self.review_passed)
 
@@ -119,6 +121,7 @@ def test_a_ticket_moved_away_during_the_coding_is_not_submitted(world):
     before = len(world.site.comments("PAY-1"))
     world.drain()
     assert (world.submitted, world.jobs()) == ([], [JobState.CANCELLED])
+    assert world.store.list_runs()[0].outcome is RunOutcome.CANCELLED
     assert (world.site.issues["PAY-1"]["status"], len(world.site.comments("PAY-1"))) == ("Backlog", before)
 
 
@@ -138,6 +141,7 @@ def test_a_change_that_fails_its_review_is_not_published(world):
     assert "Still wrong." in comment and "What I did." in comment and "taskbot submit PAY-1" in comment
     assert world.submitted == [] and world.jobs() == [JobState.HELD]
     assert world.status() == ("In progress", TaskStatus.IN_PROGRESS)
+    assert world.store.list_runs()[0].outcome is RunOutcome.HELD
 
 
 def test_a_failure_is_reported_once_and_the_ticket_moves_to_needs_info(world):
@@ -212,6 +216,7 @@ def test_coding_that_was_cut_off_starts_again_up_to_three_times(world):
             world.worker.step()
         assert world.jobs() == [JobState.CODING]
     world.worker.recover()
+    assert [run.outcome for run in world.store.list_runs()] == [RunOutcome.INTERRUPTED] * 3
     world.drain()
     assert len(world.coded) == 3 and world.jobs() == [JobState.FAILED]
 

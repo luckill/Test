@@ -10,7 +10,7 @@ import json
 import re
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,9 @@ class Usage:
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(*(getattr(self, field.name) + getattr(other, field.name) for field in fields(Usage)))
+
+    def __sub__(self, other: Usage) -> Usage:
+        return Usage(*(max(0, getattr(self, field.name) - getattr(other, field.name)) for field in fields(Usage)))
 
     @property
     def prompt(self) -> int:
@@ -44,6 +47,14 @@ class Spend:
         known = self.cost_usd is not None and other.cost_usd is not None
         return Spend(
             self.calls + other.calls, self.usage + other.usage, self.cost_usd + other.cost_usd if known else None
+        )
+
+    def __sub__(self, other: Spend) -> Spend:
+        """What was added since `other`."""
+        known = self.cost_usd is not None and other.cost_usd is not None
+        return Spend(
+            max(0, self.calls - other.calls), self.usage - other.usage,
+            max(0.0, self.cost_usd - other.cost_usd) if known else None,
         )
 
 
@@ -105,28 +116,42 @@ def call_spend(model: str, api_usage: Any) -> Spend:
     return Spend(1, usage, call_cost(model, usage) if usage != Usage() else None)
 
 
-def session_spend(files: Iterable[Path]) -> Spend:
-    """What Claude Code sessions used, from the files it saves them in.
+def reported_spend(calls: int, by_model: dict[str, dict[str, Any]], cost_usd: float | None) -> Spend:
+    """What Claude Code says a session used so far. `by_model` is its `modelUsage`."""
+    usage = Usage()
+    for used in by_model.values():
+        written, hour = used.get("cacheCreationInputTokens", 0), used.get("cacheCreationEphemeral1hInputTokens", 0)
+        usage += Usage(
+            used.get("inputTokens", 0), used.get("outputTokens", 0), used.get("cacheReadInputTokens", 0),
+            written - hour, hour,
+        )
+    return Spend(calls, usage, cost_usd)
 
-    Meant for a session that was cut off, because a finished one reports its
-    own cost. The files leave out some small calls that Claude Code makes for
-    itself, so the result is a little low.
+
+def session_spend(file: Path) -> Spend:
+    """What a Claude Code session used in all, from the file it is saved in.
+
+    Claude Code adds up a session when it closes, and again each time the
+    session is continued and closed. What came after the last total is added
+    from the messages. That leaves out a reply that was cut off and some small
+    calls Claude Code makes for itself, so it is a little low.
     """
-    total = Spend()
-    for file in files:
-        messages: dict[str, tuple[str, Any]] = {}
-        for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                row = json.loads(line)
-                if row["type"] == "assistant":
-                    # A message has a row for each of its parts, all with the usage of the whole message.
-                    messages[row["message"]["id"]] = (row["message"]["model"], row["message"]["usage"])
-            except (ValueError, KeyError, TypeError):
-                continue  # not a message, or a line that was only partly written
-        for model, usage in messages.values():
-            if model != "<synthetic>":  # written by Claude Code itself, such as the notice of an API error
-                total += call_spend(model, usage)
-    return total
+    total, messages, calls = Spend(), {}, set()
+    for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+            if row["type"] == "assistant" and row["message"]["model"] != "<synthetic>":  # one by Claude Code itself
+                # A message has a row for each of its parts, all with the usage of the whole message.
+                message = row["message"]
+                messages[message["id"]] = call_spend(message["model"], message["usage"])
+                calls.add(message["id"])
+            elif row["type"] == "cost-state":
+                cost = None if row.get("hasUnknownModelCost") else row["totalCostUSD"]
+                total, messages = reported_spend(0, row["modelUsage"], cost), {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # some other row, or one that was only partly written
+    total = sum(messages.values(), total)
+    return Spend(len(calls), total.usage, total.cost_usd)
 
 
 def _usage(api_usage: Any) -> Usage:

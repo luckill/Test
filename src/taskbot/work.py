@@ -23,13 +23,15 @@ from typing import Callable, Mapping
 
 from .agent import AgentResult
 from .coder import write_code
-from .config import Config
+from .config import Config, RepoConfig
+from .cost import Spend
 from .lock import try_lock
 from .readiness import render_task
 from .review import Review, review_change
 from .sandbox import Sandbox
-from .store import Store, StoredTask
+from .store import RunOutcome, StepKind, Store, StoredTask
 from .task import TaskStatus
+from .trace import RunRecord, close_interrupted
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ class WorkResult:
     tries: int
     cost_usd: float
     review_passed: bool  # also True when the review is turned off
+    run_id: int
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,7 @@ class Finished:
     summary: str  # for the ticket
     test_command: str
     review: str = ""  # what the review found, for the ticket
+    run_id: int | None = None  # the run it came from
 
     def save(self, space: Workspace) -> None:
         finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -134,17 +138,36 @@ def work(
     *,
     fresh: bool = False,
     remote: str | None = None,
+    job_id: int | None = None,
     coder: Callable[..., AgentResult] = write_code,
     reviewer: Callable[..., Review] = review_change,
 ) -> WorkResult:
     """Implement a task whose plan is ready. Raises WorkError when that fails."""
-    with try_lock(config.work_folder / f"{ticket_key}.lock") as alone:
+    with try_lock(ticket_lock(config, ticket_key)) as alone:
         if not alone:
             raise TemporaryError(f"{ticket_key} is already being worked on")
-        return _work(ticket_key, config, store, fresh, remote, coder, reviewer)
+        close_interrupted(store, config, ticket_key)
+        task, repo, space = _prepare(ticket_key, config, store, fresh)
+        record = RunRecord(store, config, task, space.state, job_id)
+        try:
+            result = _work(task, repo, space, config, record, remote, coder, reviewer)
+        except Exception as error:
+            record.finish(RunOutcome.FAILED, str(error) or type(error).__name__)
+            raise
+        except BaseException:  # stopped by the person or the system
+            record.finish(RunOutcome.INTERRUPTED)
+            raise
+        record.finish(RunOutcome.CODED)
+        return result
 
 
-def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: str | None, coder, reviewer) -> WorkResult:
+def ticket_lock(config: Config, ticket_key: str) -> Path:
+    """Held by whoever works in the ticket's folder."""
+    return config.work_folder / f"{ticket_key}.lock"
+
+
+def _prepare(ticket_key: str, config: Config, store: Store, fresh: bool) -> tuple[StoredTask, RepoConfig, Workspace]:
+    """Check that the work can start, and clear its place."""
     task = _planned_task(ticket_key, store)
     repo = config.repos.get(task.task.repo)
     if repo is None:
@@ -155,6 +178,14 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
         if not fresh:
             raise WorkError(f"{space.root} already has work in it. Use --fresh to delete it and start again")
         shutil.rmtree(space.root)
+    return task, repo, space
+
+
+def _work(
+    task: StoredTask, repo: RepoConfig, space: Workspace, config: Config, record: RunRecord, remote: str | None,
+    coder, reviewer,
+) -> WorkResult:
+    ticket_key = task.task.ticket_key
     branch = f"taskbot/{ticket_key}"
     base = _clone(space, remote or f"https://github.com/{task.task.repo}.git", branch)
     log.info("%s: cloned %s into %s", ticket_key, task.task.repo, space.repo)
@@ -170,7 +201,7 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
         raise WorkError("setup or the tests leave files behind that git does not ignore. Add them to .gitignore first")
 
     limits = _Limits(time.monotonic() + config.max_minutes * 60, config.max_cost_usd)
-    coding = _Coding(ticket_key, space, sandbox, base, repo.test, config.model, limits, coder)
+    coding = _Coding(ticket_key, space, sandbox, base, repo.test, config.model, limits, coder, record)
     version, fixes = coding.run(_first_prompt(task, repo.test)), 0
     review, earlier, problem = None, None, None
     while config.review_rounds:
@@ -181,6 +212,7 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
                 break
             log.info("%s: the review found %d blocking problem(s)", ticket_key, len(review.blocking))
             fixes += 1
+            record.review_fixes = fixes
             fixed = coding.run(_fix_prompt(review))
         except WorkError as error:
             # A version whose tests pass is worth more than an unfinished fix.
@@ -202,8 +234,11 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
         base_branch=space.git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/"),
         commit=space.git("rev-parse", "HEAD"),
         title=title, description=description, summary=summary, test_command=repo.test, review=notes,
+        run_id=record.id,
     )
     finished.save(space)
+    diff = space.git(*DIFF, base, "HEAD")
+    record.save("change.diff", diff)
     return WorkResult(
         folder=space.repo,
         branch=branch,
@@ -211,10 +246,11 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
         summary=f"{title}\n\n{description}\n\n{summary}",
         review=notes,
         diff_stat=space.git(*DIFF, "--stat", base, "HEAD"),
-        diff=space.git(*DIFF, base, "HEAD"),
+        diff=diff,
         tries=coding.tries,
         cost_usd=limits.spent,
         review_passed=not config.review_rounds or (review is not None and not review.error and not review.blocking),
+        run_id=record.id,
     )
 
 
@@ -253,6 +289,7 @@ class _Coding:
     model: str
     limits: _Limits
     coder: Callable[..., AgentResult]
+    record: RunRecord
     session_id: str | None = None
     tries: int = 0
 
@@ -262,7 +299,10 @@ class _Coding:
             budget, seconds = self.limits.left(f"before the tests passed. The unfinished change is in {self.space.repo}")
             self.tries += 1
             log.info("%s: Claude is working (try %d of %d)", self.ticket_key, attempt, RETRIES + 1)
-            coded = self.coder(prompt, self.sandbox, self.space.state, self.model, budget, seconds, self.session_id)
+            self.record.save("coding-prompt.md", prompt)
+            with self.record.step(StepKind.CODING, self.model) as step:
+                coded = self.coder(prompt, self.sandbox, self.space.state, self.model, budget, seconds, self.session_id)
+                step.spend, step.approximate = coded.spend or Spend(cost_usd=coded.cost_usd), coded.approximate
             self.limits.spent += coded.cost_usd
             self.session_id = coded.session_id
             if not coded.ok:
@@ -278,6 +318,8 @@ class _Coding:
                 raise WorkError(f"Claude changed nothing. It said:\n\n{coded.text}")
             log.info("%s: running the tests", self.ticket_key)
             tests = self.sandbox.run(self.test, TEST_TIMEOUT)
+            self.record.tries += 1
+            self.record.save("tests.txt", f"$ {self.test}\nexit code {tests.exit_code}\n\n{tests.output}")
             if tests.ok:
                 return _Version(tree, coded.text)
             log.info("%s: the tests failed", self.ticket_key)
@@ -288,7 +330,11 @@ class _Coding:
 def _review(task: StoredTask, version: _Version, coding: _Coding, reviewer, earlier) -> Review:
     budget, seconds = coding.limits.left("before the change was reviewed")
     diff = coding.space.git(*DIFF, coding.base, version.tree)
-    review = reviewer(task, diff, coding.sandbox, coding.space.state, coding.model, budget, seconds, earlier)
+    with coding.record.step(StepKind.REVIEW, coding.model) as step:
+        review = reviewer(task, diff, coding.sandbox, coding.space.state, coding.model, budget, seconds, earlier)
+        step.spend, step.approximate = review.spend or Spend(cost_usd=review.cost_usd), review.approximate
+    found = [f"- {'Blocking' if finding.blocking else 'Minor'}: {finding}" for finding in review.findings]
+    coding.record.save("review.md", review.error or "\n".join(found) or "Nothing was found.")
     coding.limits.spent += review.cost_usd
     return review
 

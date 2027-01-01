@@ -16,7 +16,7 @@ import logging
 from .config import Column, Config
 from .github import GitHubClient, PullRequest
 from .jira import JiraClient
-from .store import Store, StoredTask
+from .store import RunOutcome, Store, StoredTask
 from .task import TaskStatus
 from .work import Finished, TemporaryError, WorkError, Workspace, find_task
 
@@ -52,6 +52,8 @@ def submit(
         pull = github.create_pull_request(repo, finished.branch, finished.base_branch, finished.title, body)
         log.info("%s: opened %s", ticket_key, pull.url)
     store.save_pull_request(source, ticket_key, pull.number, pull.url)
+    if finished.run_id is not None:
+        store.set_run_outcome(finished.run_id, RunOutcome.SUBMITTED, pull_request=pull.number)
 
     # One comment for each version of the change that is handed over.
     comment_key = (source, ticket_key, f"pull-request-{pull.number}-{finished.commit}", COMMENT)

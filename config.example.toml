@@ -42,6 +42,7 @@ PAY = "your-org/payments"
 # max_cost_usd = 5
 # review_rounds = 2   # how often review findings go back to be fixed; 0 turns the review off
 # folder = "~/.taskbot/work"
+# traces = "~/.taskbot/traces"   # the full record of each run; nothing deletes it
 # automatic = true    # code planned tickets and open their pull requests without being asked
 # skip_labels = ["by-hand"]   # tickets with one of these Jira labels are never coded automatically
 

@@ -191,14 +191,16 @@ def test_runs_and_their_steps_are_remembered(store):
     store.finish_step(coding, spend, approximate=True)
     store.finish_run(first, RunOutcome.FAILED, error="the tests still fail", tries=3, review_fixes=1)
     second = store.start_run("jira", "PAY-2")
-    store.finish_run(second, RunOutcome.SUBMITTED, pull_request=9)
+    store.finish_run(second, RunOutcome.CODED)
+    store.set_run_outcome(second, RunOutcome.SUBMITTED, pull_request=9)
+    assert [(run.outcome, run.pull_request) for run in store.list_runs("PAY-2")] == [(RunOutcome.SUBMITTED, 9)]
 
     assert [run.id for run in store.list_runs()] == [second, first]
     [run] = store.list_runs("PAY-1")
     assert (run.outcome, run.error, run.tries, run.review_fixes) == (RunOutcome.FAILED, "the tests still fail", 3, 1)
     assert run.trace == "/traces/PAY-1/run-1" and run.ended_at
     assert [(step.run_id, step.spend, step.approximate) for step in store.list_steps("PAY-1")] == [
-        (None, Spend(1, Usage(input=5, output=6), 0.01), False), (first, spend, True),
+        (first, Spend(1, Usage(input=5, output=6), 0.01), False), (first, spend, True),
     ]
     assert store.list_steps("PAY-2") == []
 

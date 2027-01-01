@@ -60,5 +60,37 @@ def test_a_session_that_was_cut_off_is_added_up_from_its_file(tmp_path):
         row("b", 200), row("c", 999, model="<synthetic>"),
         '[1]', row("d", 400)[:40],  # cut off while it was written
     ]))
-    assert session_spend([file]) == Spend(2, Usage(output=300), pytest.approx(0.006))
-    assert session_spend([]) == Spend()
+    assert session_spend(file) == Spend(2, Usage(output=300), pytest.approx(0.006))
+
+
+def message(id, output):
+    usage = {"input_tokens": 0, "output_tokens": output}
+    return {"type": "assistant", "message": {"id": id, "model": "claude-opus-5-5", "usage": usage}}
+
+
+def total(output, cost):
+    used = {"inputTokens": 1, "outputTokens": output, "cacheReadInputTokens": 2, "cacheCreationInputTokens": 7,
+            "cacheCreationEphemeral1hInputTokens": 4}
+    return {"type": "cost-state", "totalCostUSD": cost, "modelUsage": {"claude-opus-5-5": used}}
+
+
+def test_claude_codes_own_total_wins_and_later_messages_are_added(tmp_path):
+    file = tmp_path / "session.jsonl"
+    rows = [message("a", 100), total(130, 0.5)]
+    file.write_text("\n".join(map(json.dumps, rows)))
+    assert session_spend(file) == Spend(1, Usage(1, 130, 2, 3, 4), 0.5)
+    # Continued and closed again: the new total has everything in it.
+    rows += [message("b", 50), total(190, 0.7)]
+    file.write_text("\n".join(map(json.dumps, rows)))
+    assert session_spend(file) == Spend(2, Usage(1, 190, 2, 3, 4), 0.7)
+    # Continued and cut off.
+    rows += [message("c", 1000)]
+    file.write_text("\n".join(map(json.dumps, rows)))
+    assert session_spend(file) == Spend(3, Usage(1, 1190, 2, 3, 4), pytest.approx(0.72))
+
+
+def test_what_was_added_since():
+    later, earlier = Spend(3, Usage(10, 20), 0.5), Spend(1, Usage(4, 5), 0.2)
+    assert later - earlier == Spend(2, Usage(6, 15), pytest.approx(0.3))
+    assert (earlier - later) == Spend()
+    assert (later - Spend(cost_usd=None)).cost_usd is None

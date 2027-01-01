@@ -185,7 +185,7 @@ class StepKind(StrEnum):
 
 
 class RunOutcome(StrEnum):
-    CODED = "coded"  # by hand, with nothing published
+    CODED = "coded"  # finished, with nothing published yet
     SUBMITTED = "submitted"  # its pull request was opened or updated
     HELD = "held"  # written, but not published because of its review
     FAILED = "failed"
@@ -471,23 +471,46 @@ class Store:
     # -- history -----------------------------------------------------------
 
     def start_run(self, source: str, ticket_key: str, job_id: int | None = None) -> int:
-        """Record that work on a ticket's code begins. Returns the run's id."""
-        return self._db.execute(
-            "INSERT INTO runs (source, ticket_key, job_id, started_at) VALUES (?, ?, ?, ?)",
-            (source, ticket_key, job_id, _now()),
-        ).lastrowid
+        """Record that work on a ticket's code begins. Returns the run's id.
+
+        The planning since the ticket's last run becomes part of this one.
+        """
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            run_id = self._db.execute(
+                "INSERT INTO runs (source, ticket_key, job_id, started_at) VALUES (?, ?, ?, ?)",
+                (source, ticket_key, job_id, _now()),
+            ).lastrowid
+            self._db.execute(
+                "UPDATE run_steps SET run_id = ? WHERE source = ? AND ticket_key = ? AND run_id IS NULL"
+                " AND ended_at IS NOT NULL",
+                (run_id, source, ticket_key),
+            )
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        return run_id
 
     def set_run_trace(self, run_id: int, trace: str) -> None:
         self._db.execute("UPDATE runs SET trace = ? WHERE id = ?", (trace, run_id))
 
     def finish_run(
         self, run_id: int, outcome: RunOutcome, *, error: str | None = None, tries: int | None = None,
-        review_fixes: int | None = None, pull_request: int | None = None,
+        review_fixes: int | None = None,
     ) -> None:
         self._db.execute(
-            "UPDATE runs SET ended_at = ?, outcome = ?, error = ?, tries = ?, review_fixes = ?, pull_request = ?"
-            " WHERE id = ?",
-            (_now(), str(outcome), error, tries, review_fixes, pull_request, run_id),
+            "UPDATE runs SET ended_at = ?, outcome = ?, error = ?, tries = ?, review_fixes = ? WHERE id = ?",
+            (_now(), str(outcome), error, tries, review_fixes, run_id),
+        )
+
+    def set_run_outcome(
+        self, run_id: int, outcome: RunOutcome, *, error: str | None = None, pull_request: int | None = None
+    ) -> None:
+        """Record what became of a run whose code was finished."""
+        self._db.execute(
+            "UPDATE runs SET outcome = ?, error = ?, pull_request = COALESCE(?, pull_request) WHERE id = ?",
+            (str(outcome), error, pull_request, run_id),
         )
 
     def list_runs(self, ticket_key: str | None = None) -> list[Run]:

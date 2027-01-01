@@ -323,6 +323,12 @@ One ticket may take 30 minutes and $5 of Claude's time, the review included, unl
 otherwise. The cost is Claude Code's own estimate at list prices, so the limit
 can be passed by a little.
 
+**What is kept of a run.** Every run is recorded in the database with its steps,
+tokens, cost and outcome. Its full trace, which is every message, command and
+result, goes to `~/.taskbot/traces/PAY-123/run-1` (`traces` under `[work]` changes
+the folder). Traces can quote the ticket, so they stay on this computer. Nothing
+deletes them.
+
 **What is kept out of reach.** Claude's file tools only work inside the clone.
 Every command, the tests included, runs in the macOS sandbox
 (`taskbot/sandbox.py`): it can write only to the ticket's folder, cannot read

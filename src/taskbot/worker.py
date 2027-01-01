@@ -32,10 +32,11 @@ from .github import GitHubClient, GitHubError
 from .jira import JiraClient, JiraError
 from .lock import try_lock
 from .sandbox import SandboxError
-from .store import Job, JobState, Store
+from .store import Job, JobState, RunOutcome, Store
 from .submit import submit
 from .task import TaskStatus
-from .work import Finished, TemporaryError, WorkError, Workspace, finished_file, work
+from .trace import close_interrupted
+from .work import Finished, TemporaryError, WorkError, Workspace, finished_file, ticket_lock, work
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +75,11 @@ class Worker:
 
     def recover(self) -> None:
         """Queue the coding that an earlier run of the service did not finish."""
+        for run in self._store.list_runs():
+            if run.outcome is None:
+                with try_lock(ticket_lock(self._config, run.ticket_key)) as alone:
+                    if alone:  # otherwise someone is at it by hand
+                        close_interrupted(self._store, self._config, run.ticket_key)
         for job in self._store.jobs_in(JobState.CODING):
             if job.attempts >= ATTEMPTS:
                 self._fail(job, f"taskbot was stopped {job.attempts} times while it worked on this.")
@@ -114,7 +120,7 @@ class Worker:
             return
         self._keep_earlier_work(job)
         log.info("%s: coding starts (attempt %d of %d)", job.ticket_key, job.attempts + 1, ATTEMPTS)
-        result = self._work(job.ticket_key, self._config, self._store, fresh=True)
+        result = self._work(job.ticket_key, self._config, self._store, fresh=True, job_id=job.id)
         log.info("%s: coded as %s, estimated cost $%.2f", job.ticket_key, result.commit, result.cost_usd)
         self._store.update_job(job.id, JobState.SUBMITTING if result.review_passed else JobState.HOLDING)
 
@@ -135,6 +141,7 @@ class Worker:
             f"To open the pull request anyway, run `taskbot submit {job.ticket_key}`. To have it written again, move "
             "the ticket back to **Ready for agent**."
         ))
+        self._set_outcome(job, RunOutcome.HELD)
         self._store.update_job(job.id, JobState.HELD)
 
     def _report_failure(self, job: Job) -> None:
@@ -169,8 +176,16 @@ class Worker:
         else:
             return True
         log.info("%s: not worked on: %s", job.ticket_key, reason)
+        self._set_outcome(job, RunOutcome.CANCELLED)
         self._store.update_job(job.id, JobState.CANCELLED)
         return False
+
+    def _set_outcome(self, job: Job, outcome: RunOutcome, error: str | None = None) -> None:
+        """Record what became of the code, if the job got as far as finishing it."""
+        if job.state in (JobState.SUBMITTING, JobState.HOLDING):
+            run = next((run for run in self._store.list_runs(job.ticket_key) if run.job_id == job.id), None)
+            if run:
+                self._store.set_run_outcome(run.id, outcome, error=error)
 
     def _comment(self, job: Job, text: str) -> None:
         key = (job.source, job.ticket_key, f"job-{job.id}", str(job.state))
@@ -189,6 +204,7 @@ class Worker:
 
     def _fail(self, job: Job, reason: str) -> None:
         log.warning("%s: could not be finished: %s", job.ticket_key, reason)
+        self._set_outcome(job, RunOutcome.FAILED, reason)
         first, _, details = reason.strip().partition("\n\n")
         report = f"Reason: {first}"
         if details:
