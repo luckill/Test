@@ -28,6 +28,7 @@ PAY = "your-org/payments"
 # [agent]
 # model = "claude-opus-5-5"
 
+# Tickets are coded only in repos that have a section like this.
 # How `taskbot work` runs a repo's tests, and what it runs first in a fresh clone.
 # Only setup has internet access.
 # [repos."your-org/payments"]
@@ -35,12 +36,14 @@ PAY = "your-org/payments"
 # test = ".venv/bin/python -m pytest"
 # localhost = true   # only if the tests start or call servers on this computer
 
-# Only needed to change the limits for one ticket, or where the clones go.
+# Only needed to change how tickets are coded, the limits for one ticket, or where the clones go.
 # [work]
 # max_minutes = 30
 # max_cost_usd = 5
 # review_rounds = 2   # how often review findings go back to be fixed; 0 turns the review off
 # folder = "~/.taskbot/work"
+# automatic = true    # code planned tickets and open their pull requests without being asked
+# skip_labels = ["by-hand"]   # tickets with one of these Jira labels are never coded automatically
 
 [database]
 # Relative paths are resolved against this file's folder.

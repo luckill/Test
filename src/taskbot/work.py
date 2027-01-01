@@ -24,6 +24,7 @@ from typing import Callable, Mapping
 from .agent import AgentResult
 from .coder import write_code
 from .config import Config
+from .lock import try_lock
 from .readiness import render_task
 from .review import Review, review_change
 from .sandbox import Sandbox
@@ -47,6 +48,10 @@ class WorkError(Exception):
     """The work could not be started or finished. The message says why."""
 
 
+class TemporaryError(WorkError):
+    """The same, for a reason that may pass: the network, GitHub or the Claude API."""
+
+
 @dataclass(frozen=True)
 class WorkResult:
     folder: Path
@@ -58,6 +63,7 @@ class WorkResult:
     diff: str
     tries: int
     cost_usd: float
+    review_passed: bool  # also True when the review is turned off
 
 
 @dataclass(frozen=True)
@@ -107,17 +113,17 @@ class Finished:
     review: str = ""  # what the review found, for the ticket
 
     def save(self, space: Workspace) -> None:
-        _finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls, space: Workspace) -> Finished:
         try:
-            return cls(**json.loads(_finished_file(space).read_text(encoding="utf-8")))
+            return cls(**json.loads(finished_file(space).read_text(encoding="utf-8")))
         except FileNotFoundError:
             raise WorkError(f"there is no finished work in {space.root}. Run taskbot work first") from None
 
 
-def _finished_file(space: Workspace) -> Path:
+def finished_file(space: Workspace) -> Path:
     return space.root / "finished.json"
 
 
@@ -132,6 +138,13 @@ def work(
     reviewer: Callable[..., Review] = review_change,
 ) -> WorkResult:
     """Implement a task whose plan is ready. Raises WorkError when that fails."""
+    with try_lock(config.work_folder / f"{ticket_key}.lock") as alone:
+        if not alone:
+            raise TemporaryError(f"{ticket_key} is already being worked on")
+        return _work(ticket_key, config, store, fresh, remote, coder, reviewer)
+
+
+def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: str | None, coder, reviewer) -> WorkResult:
     task = _planned_task(ticket_key, store)
     repo = config.repos.get(task.task.repo)
     if repo is None:
@@ -201,6 +214,7 @@ def work(
         diff=space.git(*DIFF, base, "HEAD"),
         tries=coding.tries,
         cost_usd=limits.spent,
+        review_passed=not config.review_rounds or (review is not None and not review.error and not review.blocking),
     )
 
 
@@ -252,7 +266,8 @@ class _Coding:
             self.limits.spent += coded.cost_usd
             self.session_id = coded.session_id
             if not coded.ok:
-                raise WorkError(f"Claude stopped: {coded.text}. Any unfinished change is in {self.space.repo}")
+                error = TemporaryError if coded.temporary else WorkError
+                raise error(f"Claude stopped: {coded.text}. Any unfinished change is in {self.space.repo}")
 
             # Staged before the tests run, so files the tests write are not committed.
             self.space.git("add", "--all")
@@ -317,7 +332,10 @@ def _clone(space: Workspace, remote: str, branch: str) -> str:
     for folder in (space.root, space.root / "home", space.root / "tmp", space.state):
         folder.mkdir(parents=True, exist_ok=True)
     # The person's own git settings apply here, so a private repo they can clone works.
-    _git("clone", "--quiet", f"--separate-git-dir={space.git_dir}", "--", remote, str(space.repo), cwd=space.root)
+    try:
+        _git("clone", "--quiet", f"--separate-git-dir={space.git_dir}", "--", remote, str(space.repo), cwd=space.root)
+    except WorkError as error:
+        raise TemporaryError(str(error)) from None
     space.git("switch", "--quiet", "--create", branch)
     return space.git("rev-parse", "HEAD")
 

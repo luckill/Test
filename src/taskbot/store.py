@@ -3,7 +3,8 @@
 `tasks` holds one row per ticket. `handoffs` holds one row per move of a
 ticket into "Ready for agent", which is what makes a repeat trigger for the
 same move a no-op, and records how that hand-off was triaged. `bot_comments`
-remembers which comments on a ticket the service posted itself.
+remembers which comments on a ticket the service posted itself. `jobs` is the
+queue of tickets to code.
 
 A database made by an earlier version gains the newer columns when it is opened.
 """
@@ -58,6 +59,17 @@ CREATE TABLE IF NOT EXISTS bot_comments (
     comment_id       TEXT NOT NULL,
     PRIMARY KEY (source, ticket_key, status_change_id, kind)
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source      TEXT NOT NULL,
+    ticket_key  TEXT NOT NULL,
+    state       TEXT NOT NULL,            -- see taskbot/worker.py
+    attempts    INTEGER NOT NULL DEFAULT 0,  -- at the current state
+    not_before  REAL NOT NULL DEFAULT 0,  -- Unix time of the next attempt
+    report      TEXT,                     -- what to tell the ticket when the job failed
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
 """
 
 # Columns added after the first version, for databases that already exist.
@@ -106,6 +118,28 @@ class HandoffRecord:
     def decided(self) -> bool:
         """Whether triage has already chosen how to answer this hand-off."""
         return self.reply_kind is not None
+
+
+class JobState(StrEnum):
+    QUEUED = "queued"
+    CODING = "coding"
+    SUBMITTING = "submitting"
+    HOLDING = "holding"
+    FAILING = "failing"
+    DONE = "done"
+    HELD = "held"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    source: str
+    ticket_key: str
+    state: JobState
+    attempts: int
+    report: str | None
 
 
 class Store:
@@ -311,6 +345,47 @@ class Store:
             " WHERE source = ? AND ticket_key = ?",
             (number, url, _now(), source, ticket_key),
         )
+
+    # -- jobs --------------------------------------------------------------
+
+    def add_job(self, source: str, ticket_key: str) -> None:
+        """Queue a ticket to be coded, unless it is queued already."""
+        now = _now()
+        self._db.execute(
+            "INSERT INTO jobs (source, ticket_key, state, created_at, updated_at) SELECT ?, ?, ?, ?, ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE source = ? AND ticket_key = ? AND state = ?)",
+            (source, ticket_key, str(JobState.QUEUED), now, now, source, ticket_key, str(JobState.QUEUED)),
+        )
+
+    def next_job(self, now: float) -> Job | None:
+        """The oldest job that is due. One that is queued waits until triage is through with its ticket."""
+        row = self._db.execute(
+            "SELECT jobs.* FROM jobs JOIN tasks USING (source, ticket_key) WHERE not_before <= ?"
+            " AND (state IN (?, ?, ?) OR (state = ? AND status = ?)) ORDER BY jobs.id LIMIT 1",
+            (now, str(JobState.SUBMITTING), str(JobState.HOLDING), str(JobState.FAILING),
+             str(JobState.QUEUED), str(TaskStatus.IN_PROGRESS)),
+        ).fetchone()
+        return _job(row) if row else None
+
+    def jobs_in(self, state: JobState) -> list[Job]:
+        return [_job(row) for row in self._db.execute("SELECT * FROM jobs WHERE state = ? ORDER BY id", (str(state),))]
+
+    def has_newer_job(self, job: Job) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM jobs WHERE source = ? AND ticket_key = ? AND id > ?", (job.source, job.ticket_key, job.id)
+        ).fetchone() is not None
+
+    def update_job(
+        self, job_id: int, state: JobState, *, attempts: int = 0, not_before: float = 0, report: str | None = None
+    ) -> None:
+        self._db.execute(
+            "UPDATE jobs SET state = ?, attempts = ?, not_before = ?, report = ?, updated_at = ? WHERE id = ?",
+            (str(state), attempts, not_before, report, _now(), job_id),
+        )
+
+
+def _job(row: sqlite3.Row) -> Job:
+    return Job(row["id"], row["source"], row["ticket_key"], JobState(row["state"]), row["attempts"], row["report"])
 
 
 def _stored(row: sqlite3.Row) -> StoredTask:

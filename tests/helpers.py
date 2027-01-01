@@ -89,6 +89,7 @@ class FakeJira:
             "description": description,
             "type": issue_type,
             "status": status,
+            "labels": [],
             "histories": [],
             "comments": [],
         }
@@ -163,6 +164,7 @@ class FakeJira:
                         "summary": issue["summary"],
                         "description": issue["description"],
                         "issuetype": {"name": issue["type"]},
+                        "labels": issue["labels"],
                         "project": {"key": issue["key"].split("-")[0]},
                         "status": {"id": _status_id(issue["status"]), "name": issue["status"]},
                     },

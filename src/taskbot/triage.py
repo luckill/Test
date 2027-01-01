@@ -65,7 +65,7 @@ _NEXT = {
 }
 _STARTS_WORK = {PLAN, APPROVED}
 
-APPROVED_COMMENT = "The draft is approved and ready to be worked on. The code has not been started yet."
+APPROVED_COMMENT = "The draft is approved. This is ready to be worked on."
 
 
 @dataclass(frozen=True)
@@ -126,7 +126,7 @@ def questions_comment(readiness: Readiness) -> str:
 
 
 def plan_comment(plan: str) -> str:
-    return f"**Technical plan**\n\n{plan}\n\nThis is ready to be worked on. The code has not been started yet."
+    return f"**Technical plan**\n\n{plan}\n\nThis is ready to be worked on."
 
 
 def draft_comment(draft: Draft, plan: str) -> str:
@@ -162,7 +162,7 @@ def failure_comment(error: Exception) -> str:
 
 
 def start_work(task: StoredTask) -> None:
-    """Called when a task is ready to implement. For now the code is written by `taskbot work`, by hand."""
+    """Called when a task is ready to implement and coding does not start by itself. See `queue_work` in cli.py."""
     log.info("%s: ready to implement in %s; run: taskbot work %s", task.task.ticket_key, task.task.repo, task.task.ticket_key)
 
 

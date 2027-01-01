@@ -41,6 +41,7 @@ class Ticket:
     # Identifies the move into the current status. A ticket that leaves a
     # column and comes back gets a new one.
     status_change_id: str
+    labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,7 @@ class JiraClient:
         issue = self._request(
             "GET",
             f"/rest/api/3/issue/{quote(key, safe='')}",
-            params={"fields": "summary,description,issuetype,project,status", "expand": "changelog"},
+            params={"fields": "summary,description,issuetype,project,status,labels", "expand": "changelog"},
         )
         fields = issue["fields"]
         status = fields["status"]
@@ -105,6 +106,7 @@ class JiraClient:
             description=adf_to_markdown(fields.get("description")),
             status=status["name"],
             status_change_id=self._status_change_id(issue["key"], status, issue.get("changelog")),
+            labels=tuple(fields.get("labels") or ()),
         )
 
     def _status_change_id(self, key: str, status: Mapping, changelog: Mapping | None) -> str:

@@ -140,7 +140,7 @@ def test_complete_story_gets_a_plan_moves_to_in_progress_and_starts(world):
 
     assert world.site.comment_texts("PAY-1") == [
         "Task received",
-        f"**Technical plan**\n\n{PLAN}\n\nThis is ready to be worked on. The code has not been started yet.",
+        f"**Technical plan**\n\n{PLAN}\n\nThis is ready to be worked on.",
     ]
     assert world.status() == "In progress"
     assert world.task().status is TaskStatus.IN_PROGRESS
