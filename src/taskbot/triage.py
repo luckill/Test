@@ -7,7 +7,7 @@ picks the path:
 - partial:  post questions about the gaps only, move the ticket to "Needs
             info". Moving it back to "Ready for agent" is a new hand-off, so
             the check runs again.
-- none:     the ticket has no acceptance criteria. Draft a story, acceptance
+- none:     a feature has no acceptance criteria. Draft a story, acceptance
             criteria and a plan, post them in one comment and move the ticket
             to "Plan review". Nothing starts until the draft is approved.
 
@@ -17,7 +17,10 @@ anything. A reply in the comments or an edited description is not approval:
 the check runs again, and a new draft is written with the replies in front
 of it.
 
-A ticket that has no acceptance criteria and does not say what is wanted
+Bugs and chores can start without acceptance criteria, so they are only ever
+complete or partial.
+
+A feature that has no acceptance criteria and does not say what is wanted
 either leaves nothing to draft from. It is asked that one question and goes
 to "Needs info".
 """
@@ -45,8 +48,8 @@ log = logging.getLogger(__name__)
 
 class Classification(StrEnum):
     COMPLETE = "complete"  # ready to start as written
-    PARTIAL = "partial"  # acceptance criteria were given, but there are gaps to ask about
-    NONE = "none"  # no acceptance criteria: the agent drafts the specification
+    PARTIAL = "partial"  # there are gaps to ask about
+    NONE = "none"  # a feature without acceptance criteria: the agent drafts the specification
 
 
 # What the agent answers a hand-off with. The same word is the kind of the
@@ -62,7 +65,7 @@ _NEXT = {
 }
 _STARTS_WORK = {PLAN, APPROVED}
 
-APPROVED_COMMENT = "The draft is approved and ready to be worked on. The code has not been started yet."
+APPROVED_COMMENT = "The draft is approved. This is ready to be worked on."
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,7 @@ class Decision:
 def classify(readiness: Readiness) -> Classification:
     if readiness.ready:
         return Classification.COMPLETE
-    if readiness.acceptance_criteria.status is FieldStatus.MISSING:
+    if readiness.criteria_required and readiness.acceptance_criteria.status is FieldStatus.MISSING:
         return Classification.NONE
     return Classification.PARTIAL
 
@@ -111,7 +114,7 @@ def questions_comment(readiness: Readiness) -> str:
         "I can't start on this yet. Please answer the questions below in the ticket's "
         "description, not in a comment, then move the ticket back to **Ready for agent**."
     ]
-    if readiness.acceptance_criteria.status is FieldStatus.MISSING:
+    if readiness.criteria_required and readiness.acceptance_criteria.status is FieldStatus.MISSING:
         lines += [
             "",
             "If you have acceptance criteria, list them in the description under the heading "
@@ -123,7 +126,7 @@ def questions_comment(readiness: Readiness) -> str:
 
 
 def plan_comment(plan: str) -> str:
-    return f"**Technical plan**\n\n{plan}\n\nThis is ready to be worked on. The code has not been started yet."
+    return f"**Technical plan**\n\n{plan}\n\nThis is ready to be worked on."
 
 
 def draft_comment(draft: Draft, plan: str) -> str:
@@ -159,7 +162,7 @@ def failure_comment(error: Exception) -> str:
 
 
 def start_work(task: StoredTask) -> None:
-    """Called when a task is ready to implement. For now the code is written by `taskbot work`, by hand."""
+    """Called when a task is ready to implement and coding does not start by itself. See `queue_work` in cli.py."""
     log.info("%s: ready to implement in %s; run: taskbot work %s", task.task.ticket_key, task.task.repo, task.task.ticket_key)
 
 

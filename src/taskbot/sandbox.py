@@ -16,11 +16,13 @@ nothing is run without one.
 
 from __future__ import annotations
 
+import atexit
 import os
 import signal
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -92,6 +94,9 @@ class Sandbox:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        # The command has a session of its own, so it would outlive the service.
+        stop = partial(_kill_group, process)
+        atexit.register(stop)
         exit_code = None
         try:
             output, _ = process.communicate(timeout=max(timeout, 0.1))
@@ -101,7 +106,8 @@ class Sandbox:
             output, _ = process.communicate()
         finally:
             # Nothing the command left behind keeps running.
-            _kill_group(process)
+            stop()
+            atexit.unregister(stop)
         text = output.decode("utf-8", "replace")
         if len(text) > MAX_OUTPUT:
             text = f"[{len(text) - MAX_OUTPUT} earlier characters left out]\n{text[-MAX_OUTPUT:]}"

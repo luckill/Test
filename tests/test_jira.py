@@ -57,7 +57,7 @@ def test_get_ticket_reads_fields_and_converts_the_description(site, jira):
     assert (ticket.summary, ticket.status) == ("Wrong refund currency", "Ready for agent")
     assert ticket.description.startswith("## Story\n\nRefunds use the wrong currency.")
     _, _, query, _ = site.requests[-1]
-    assert query == {"fields": "summary,description,issuetype,project,status", "expand": "changelog"}
+    assert query == {"fields": "summary,description,issuetype,project,status,labels", "expand": "changelog"}
 
 
 def test_requests_carry_basic_auth(site, tmp_path):

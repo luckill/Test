@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import queue
+import signal
 import sys
 import threading
 import time
@@ -19,11 +20,12 @@ from .github import GitHubClient, GitHubError
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
 from .sandbox import SandboxError
-from .store import Store
+from .store import Store, StoredTask
 from .submit import submit
-from .triage import triage
+from .triage import start_work, triage
 from .webhook import PATH, make_server
 from .work import WorkError, work
+from .worker import Worker, run_forever, run_once, why_not
 
 log = logging.getLogger("taskbot")
 
@@ -64,6 +66,17 @@ def run(
                 raise
 
 
+def queue_work(task: StoredTask, config: Config, store: Store, wake: threading.Event) -> None:
+    """Called when a task is ready to implement: hand it to the worker."""
+    key, repo = task.task.ticket_key, task.task.repo
+    if repo not in config.repos:
+        log.warning('%s: not coded: add a [repos."%s"] section with a test command to the config file', key, repo)
+        return
+    store.add_job(task.task.source, key)
+    log.info("%s: queued for coding", key)
+    wake.set()
+
+
 def check(config: Config, jira: JiraClient, github: GitHubClient | None = None) -> bool:
     """Verify the Jira side of the setup, and the GitHub token if there is one. Prints a line per finding."""
     ok = True
@@ -94,6 +107,8 @@ def check(config: Config, jira: JiraClient, github: GitHubClient | None = None) 
                 continue
             print(f"{project} -> {repo}: GITHUB_TOKEN {'can' if pushes else 'cannot'} push")
             ok = ok and pushes
+    problem = why_not(config)
+    print(f"Coding does not start by itself: {problem}" if problem else "Coding starts by itself when a plan is ready")
     return ok
 
 
@@ -138,8 +153,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="taskbot")
     parser.add_argument("--config", default="config.toml", help="path to the config file")
     commands = parser.add_subparsers(dest="command", required=True)
-    run_parser = commands.add_parser("run", help="watch Jira and record tasks")
-    run_parser.add_argument("--once", action="store_true", help="poll once and exit")
+    run_parser = commands.add_parser("run", help="watch Jira, plan the tickets and code them")
+    run_parser.add_argument("--once", action="store_true", help="poll once, do the coding that is due, and exit")
     commands.add_parser("check", help="verify the Jira credentials and board columns")
     work_parser = commands.add_parser("work", help="write the code for one planned ticket, on a local branch")
     work_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
@@ -169,8 +184,23 @@ def main(argv: list[str] | None = None) -> int:
     # (ANTHROPIC_API_KEY, which load_env_file may have filled in) when the first
     # ticket is assessed.
     assess = partial(triage, jira=jira, store=store, claude=anthropic.Anthropic(), model=config.model)
+    # Stopped this way, Python would skip the cleanup that ends a running Claude and its commands.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    wake = threading.Event()
+    problem = why_not(config)
+    if problem:
+        log.warning("coding does not start by itself: %s", problem)
+        assess = partial(assess, start=start_work)
+    else:
+        assess = partial(assess, start=partial(queue_work, config=config, store=store, wake=wake))
+        if not args.once:
+            # A SQLite connection belongs to the thread that opens it.
+            make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
+            threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
     try:
         run(config, jira, store, once=args.once, triage=assess)
+        if not problem:
+            run_once(Worker(config, store, jira, github), config)
     except KeyboardInterrupt:
         pass
     except Exception:

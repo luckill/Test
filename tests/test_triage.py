@@ -140,7 +140,7 @@ def test_complete_story_gets_a_plan_moves_to_in_progress_and_starts(world):
 
     assert world.site.comment_texts("PAY-1") == [
         "Task received",
-        f"**Technical plan**\n\n{PLAN}\n\nThis is ready to be worked on. The code has not been started yet.",
+        f"**Technical plan**\n\n{PLAN}\n\nThis is ready to be worked on.",
     ]
     assert world.status() == "In progress"
     assert world.task().status is TaskStatus.IN_PROGRESS
@@ -236,7 +236,7 @@ APPROVED_STORY = (
 
 def hand_over_without_criteria(world, summary="Refund in the currency of the payment", description=None):
     """PAY-2 has a title and no acceptance criteria; the agent drafts for it."""
-    world.site.add_issue("PAY-2", summary=summary, description=description)
+    world.site.add_issue("PAY-2", issue_type="Story", summary=summary, description=description)
     world.claude.verdict = verdict([], story=field("unclear", "Which refunds are meant?"))
     world.claude.plan = PLAN
     return world.hand_over("PAY-2")
@@ -272,7 +272,7 @@ def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
 
     assert world.claude.kinds == ["readiness", "draft", "plan"]
     _, draft_request = world.claude.requests[1]
-    assert draft_request.startswith("Task type: bug\n\n<story>\nRefund in the currency of the payment\n</story>")
+    assert draft_request.startswith("Task type: feature\n\n<story>\nRefund in the currency of the payment\n</story>")
     _, plan_request = world.claude.requests[2]  # the plan is written for the task as drafted
     assert f"<story>\n{APPROVED_STORY}\n</story>" in plan_request
     assert "<acceptance_criteria>\n1. A refund of a EUR payment is issued in EUR.\n2. A refund never" in plan_request
@@ -283,7 +283,7 @@ def test_ticket_without_criteria_gets_a_draft_and_waits_in_plan_review(world):
 
 
 def test_a_clear_story_without_criteria_gets_a_draft_too(world):
-    world.site.add_issue("PAY-2", description=doc(heading(2, "Story"), para("Refunds use the wrong currency.")))
+    world.site.add_issue("PAY-2", issue_type="Story", description=doc(heading(2, "Story"), para("Refunds use the wrong currency.")))
     world.claude.verdict = verdict([], story=field())  # the story is present
     world.hand_over("PAY-2")
     assert world.status("PAY-2") == "Plan review"
@@ -374,7 +374,7 @@ def test_a_draft_cannot_be_approved_after_the_agent_has_answered_something_else(
 
 
 def test_a_ticket_that_says_nothing_is_asked_what_is_wanted_and_then_drafted_from_the_reply(world):
-    world.site.add_issue("PAY-2", description=None, summary="Do the thing")
+    world.site.add_issue("PAY-2", issue_type="Story", description=None, summary="Do the thing")
     world.claude.verdict = verdict([], story=field("missing", "What should change?"))
     assert world.hand_over("PAY-2") == [("PAY-2", Outcome.CREATED)]
 
@@ -500,3 +500,40 @@ def test_a_jira_failure_is_finished_later_without_asking_or_posting_twice(world,
     assert texts.count("Task received") == 1
     assert len([text for text in texts if text.startswith("**Technical plan**")]) == 1
     assert world.started == ["PAY-1"]
+
+
+# -- bugs and chores --------------------------------------------------------
+
+@pytest.mark.parametrize("issue_type, done_when", [
+    ("Bug", "done when the steps to reproduce no longer show the problem"),
+    ("Task", "done when the change in the story is made"),
+    ("Sub-task", "done when the change in the story is made"),
+])
+def test_a_clear_bug_or_chore_starts_without_criteria(world, issue_type, done_when):
+    world.site.add_issue("PAY-2", issue_type=issue_type, description=doc(para("What is wanted, in full.")))
+    world.claude.verdict = verdict([], story=field())
+    world.hand_over("PAY-2")
+    assert world.claude.kinds == ["readiness", "plan"]  # no draft
+    assert done_when in world.claude.requests[1][1]
+    assert world.status("PAY-2") == "In progress"
+    assert world.started == ["PAY-2"]
+    assert world.handoff("PAY-2").classification == "complete"
+
+
+@pytest.mark.parametrize("issue_type", ["Bug", "Task"])
+@pytest.mark.parametrize("status", ["unclear", "missing"])
+def test_a_bug_or_chore_with_a_gap_is_asked_only_about_the_gap(world, issue_type, status):
+    world.site.add_issue("PAY-2", issue_type=issue_type, description=doc(para("It is broken.")))
+    world.claude.verdict = verdict([], story=field(status, "Which steps show the problem?"))
+    world.hand_over("PAY-2")
+    assert world.claude.kinds == ["readiness"]
+    asked = world.site.comment_texts("PAY-2")[-1]
+    assert asked.endswith("**Ready for agent**.\n\n**Story**\n\n- Which steps show the problem?")
+    assert world.status("PAY-2") == "Needs info"
+    assert world.started == []
+
+
+def test_criteria_on_a_bug_are_still_checked(world):
+    world.claude.verdict = verdict([True, ERRORS_QUESTION])
+    world.hand_over()  # PAY-1 is a bug with two criteria
+    assert world.status() == "Needs info"

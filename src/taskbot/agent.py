@@ -37,6 +37,7 @@ class AgentResult:
     session_id: str | None
     cost_usd: float  # an estimate, at list prices
     data: Any = None  # the answer, when a schema was given
+    temporary: bool = False  # whether it stopped for a reason that may pass, such as a lost connection
 
 
 def require_sdk() -> None:
@@ -112,13 +113,15 @@ async def _run_agent(
     except ClaudeSDKError as error:
         # The SDK may raise after it has delivered a result that says what went wrong.
         if result is None:
-            return AgentResult(False, f"Claude Code failed: {error}", session_id, 0.0)
+            return AgentResult(False, f"Claude Code failed: {error}", session_id, 0.0, temporary=True)
     if result is None:
-        return AgentResult(False, "Claude Code ended without a result", session_id, 0.0)
+        return AgentResult(False, "Claude Code ended without a result", session_id, 0.0, temporary=True)
     return AgentResult(
         ok=result.subtype == "success" and not result.is_error,
         text=result.result or "; ".join(result.errors or []) or result.subtype,
         session_id=result.session_id,
         cost_usd=result.total_cost_usd or 0.0,
         data=result.structured_output,
+        # Reaching a limit has a subtype of its own. This is a failed call to the API.
+        temporary=result.subtype == "success" and result.is_error,
     )

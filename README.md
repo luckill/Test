@@ -1,12 +1,13 @@
 # taskbot
 
 Turns Jira tickets into task records for a coding agent, and decides whether
-each one is ready to start.
+each one is ready to start. Once a plan is ready it has Claude write the code, and
+opens a pull request for you to review.
 
 When a ticket is dragged to **Ready for agent**, the service stores one task
 record for it and comments "Task received". It then reads the story: a complete
 story gets a technical plan and moves to "In progress", a story with gaps gets
-questions and moves to "Needs info", and a ticket with no acceptance criteria
+questions and moves to "Needs info", and a feature with no acceptance criteria
 gets a drafted story and plan and waits in "Plan review" for approval.
 
 ## How it works
@@ -131,7 +132,7 @@ This signs in and reports any column that is missing from a mapped project.
 
 ```sh
 .venv/bin/taskbot run          # keep watching
-.venv/bin/taskbot run --once   # poll once and exit
+.venv/bin/taskbot run --once   # poll once, do the coding that is due, and exit
 ```
 
 ### Switching to the webhook
@@ -162,9 +163,9 @@ It needs a Claude API key in `ANTHROPIC_API_KEY`.
    well" fails. Every gap comes with a question for the ticket's author.
 2. **Classification.** The story is `complete` when the story and the
    acceptance criteria are present, every criterion is testable and neither
-   optional field is unclear. It is `none` when the ticket has no acceptance
+   optional field is unclear. It is `none` when a feature has no acceptance
    criteria at all, however clear its story is. Anything in between is
-   `partial`.
+   `partial`. Bugs and chores have [their own rule](#bugs-and-chores).
 3. **Path.**
 
 | Story | What the service does |
@@ -177,8 +178,24 @@ Moving a ticket back to "Ready for agent" is a new hand-off, so the check
 runs again. Write the story and the acceptance criteria in the ticket's
 description, under the headings in `templates/story.md`. Acceptance criteria
 are only read from there. Replies in the comments are passed to the model as
-background, so criteria listed in a comment do not count as given and the
-service drafts its own.
+background, so criteria listed in a comment do not count as given, and for a
+feature the service drafts its own.
+
+### Bugs and chores
+
+Bugs and chores need no user story and no acceptance criteria, and never get a
+draft.
+
+| Type | What the description must say | Without acceptance criteria, it is done when |
+| --- | --- | --- |
+| Bug | What goes wrong, and steps to reproduce it | The steps no longer show the problem and a test covers it |
+| Chore | What should change, and why | The change is made and nothing else behaves differently |
+
+With that, the ticket gets a plan and moves straight to "In progress", with no
+approval step. Without it, the service asks only for what is missing and moves
+the ticket to "Needs info". Acceptance criteria that are given are still
+checked. Jira's "Task" and "Sub-task" count as chores unless
+`[jira.issue_types]` says otherwise.
 
 ### Approving a draft
 
@@ -195,7 +212,7 @@ Any comment written after the draft counts as a reply, including one that
 only says the draft looks good. To approve, move the ticket without
 commenting.
 
-A ticket with no acceptance criteria that does not say what is wanted either,
+A feature with no acceptance criteria that does not say what is wanted either,
 such as one whose only text is the title "Do the thing", leaves nothing to
 draft from. It is asked what should change and moves to "Needs info". The
 draft is written once that is answered.
@@ -205,9 +222,8 @@ it to "Needs info" and does not retry on its own. A failed call to Jira or to
 the Claude API is retried on the next poll, without asking the model again or
 posting a comment twice.
 
-"Starts work" currently means the task is marked `in_progress`. The code is
-written when you run [`taskbot work`](#writing-the-code). `start_work` in
-`taskbot/triage.py` is the place to start that automatically.
+"Starts work" means the task is marked `in_progress` and queued for
+[coding](#automatic-coding).
 
 The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 
@@ -215,6 +231,49 @@ The model is `claude-opus-5-5` unless `config.toml` says otherwise:
 [agent]
 model = "claude-haiku-5-5"
 ```
+
+## Automatic coding
+
+`taskbot run` codes a ticket as soon as its plan is ready, or its draft is
+approved, and then opens the pull request (`taskbot/worker.py`). You read the
+change on GitHub. Nothing is merged for you.
+
+It does what [`taskbot work`](#writing-the-code) and then
+[`taskbot submit`](#opening-the-pull-request) do, so it needs what they need:
+macOS, the Claude Agent SDK, `GITHUB_TOKEN` and a `[repos]` section for the repo.
+`taskbot check` says whether it can start. Without them, tickets are still
+planned, and you can run the two commands yourself.
+
+| How it ends | What happens to the ticket |
+| --- | --- |
+| The tests pass and the reviewer has no blocking problems | The pull request is opened and the ticket moves to "In review". |
+| The tests pass, but blocking problems are left or the review failed | No pull request. The ticket gets the summary and the review and stays in "In progress". Run `taskbot submit` to open it anyway. |
+| The code could not be finished | The ticket gets the reason and moves to "Needs info". |
+
+- **Only new plans.** A ticket is queued when its plan is made. Tickets that
+  were already in "In progress" are left alone.
+- **One at a time.** Coding runs beside the polling, so new tickets are still
+  planned meanwhile.
+- **Stopping it.** Move the ticket out of "In progress". A run that is under way
+  still finishes, but nothing is published.
+- **Trying again.** Moving a ticket back to "Ready for agent" makes a new plan and
+  codes it again. A feature without acceptance criteria in its description gets a
+  new draft to approve first.
+- **Temporary failures**, such as a lost connection, are retried up to three
+  times in all. Coding that was cut off because taskbot stopped starts again when
+  it is next run. Each attempt has the full time and cost limit.
+- **Earlier work** in the ticket's folder is moved to `PAY-123.previous`, which
+  replaces what was there.
+
+```toml
+[work]
+automatic = false              # only code when `taskbot work` is run
+skip_labels = ["by-hand"]      # never code tickets with one of these labels automatically
+```
+
+The title, the description and the change go to GitHub before anyone has read
+them. Claude is told to keep private ticket details out, but if the repo is
+public, turn this off or use the label for tickets that hold any.
 
 ## Writing the code
 

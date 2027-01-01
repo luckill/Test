@@ -18,7 +18,7 @@ from .github import GitHubClient, PullRequest
 from .jira import JiraClient
 from .store import Store, StoredTask
 from .task import TaskStatus
-from .work import Finished, WorkError, Workspace, find_task
+from .work import Finished, TemporaryError, WorkError, Workspace, find_task
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +72,10 @@ def pull_request_body(ticket_key: str, finished: Finished) -> str:
 
 def _push(space: Workspace, finished: Finished, stored: StoredTask, store: Store, token: str, remote: str) -> None:
     ref = f"refs/heads/{finished.branch}"
-    listed = space.git("ls-remote", "--", remote, ref, extra_env=_sign_in(token))
+    try:
+        listed = space.git("ls-remote", "--", remote, ref, extra_env=_sign_in(token))
+    except WorkError as error:
+        raise TemporaryError(str(error)) from None
     there = listed.split()[0] if listed else ""
     if there == finished.commit:
         return

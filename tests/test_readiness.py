@@ -92,7 +92,7 @@ def test_task_with_testable_criteria_is_ready_even_without_the_optional_fields()
     ({"story": {"reason": "Only a title.", "status": "missing", "question": "What is wanted?"}}, {}),
     ({"pointers": {"reason": "Not clear.", "status": "unclear", "question": "Which file is 'the usual one'?"}}, {}),
     ({"out_of_scope": {"reason": "'Other stuff' could mean anything.", "status": "unclear", "question": ""}}, {}),
-    ({}, {"acceptance_criteria": []}),
+    ({}, {"acceptance_criteria": [], "type": TaskType.FEATURE}),
 ])
 def test_not_ready(verdict_changes, task_changes):
     task = make_task(**{"acceptance_criteria": ["Returns 404 for unknown IDs"], **task_changes})
