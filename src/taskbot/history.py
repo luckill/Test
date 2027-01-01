@@ -54,6 +54,8 @@ def ticket_report(store: Store, ticket_key: str, is_running: Callable[[str], boo
         ]
         if run.tries:
             lines.append(f"Test tries: {run.tries}. Rounds of review fixes: {run.review_fixes or 0}.")
+        if run.paused:
+            lines.append("It was interrupted and went on later. The pause is not counted in its time.")
         if run.trace:
             lines.append(f"Trace: {run.trace}")
         if run.error:
@@ -102,7 +104,8 @@ def _when(timestamp: str) -> str:
 def _time(item: Run | Step) -> str:
     if item.ended_at is None:
         return "-"
-    seconds = round((datetime.fromisoformat(item.ended_at) - datetime.fromisoformat(item.started_at)).total_seconds())
+    seconds = (datetime.fromisoformat(item.ended_at) - datetime.fromisoformat(item.started_at)).total_seconds()
+    seconds = max(0, round(seconds - getattr(item, "paused", 0)))
     minutes, seconds = divmod(seconds, 60)
     return f"{minutes}m {seconds:02}s" if minutes else f"{seconds}s"
 

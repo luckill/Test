@@ -114,6 +114,7 @@ _ADDED_COLUMNS = (
     ("tasks", "pushed_commit", "TEXT"),
     ("tasks", "pull_request", "INTEGER"),
     ("tasks", "pull_request_url", "TEXT"),
+    ("runs", "paused", "REAL NOT NULL DEFAULT 0"),  # seconds between an interruption and going on
 )
 
 # What a reply saved before `reply_kind` existed was, going by the classification.
@@ -227,6 +228,7 @@ class Run:
     review_fixes: int | None
     pull_request: int | None
     trace: str | None
+    paused: float = 0.0  # seconds in which nothing was done, between an interruption and going on
 
 
 class Store:
@@ -507,11 +509,21 @@ class Store:
 
     def finish_run(
         self, run_id: int, outcome: RunOutcome, *, error: str | None = None, tries: int | None = None,
-        review_fixes: int | None = None,
+        review_fixes: int | None = None, ended_at: str | None = None,
     ) -> None:
         self._db.execute(
             "UPDATE runs SET ended_at = ?, outcome = ?, error = ?, tries = ?, review_fixes = ? WHERE id = ?",
-            (_now(), str(outcome), error, tries, review_fixes, run_id),
+            (ended_at or _now(), str(outcome), error, tries, review_fixes, run_id),
+        )
+
+    def reopen_run(self, run_id: int) -> None:
+        """Go on with a run that was interrupted."""
+        row = self._db.execute("SELECT ended_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+        ended = row["ended_at"] or _now()
+        pause = (datetime.fromisoformat(_now()) - datetime.fromisoformat(ended)).total_seconds()
+        self._db.execute(
+            "UPDATE runs SET ended_at = NULL, outcome = NULL, error = NULL, paused = paused + ? WHERE id = ?",
+            (max(0.0, pause), run_id),
         )
 
     def set_run_outcome(
@@ -539,13 +551,16 @@ class Store:
             (run_id, source, ticket_key, str(kind), model, _now()),
         ).lastrowid
 
-    def finish_step(self, step_id: int, spend: Spend, *, model: str | None = None, approximate: bool = False) -> None:
+    def finish_step(
+        self, step_id: int, spend: Spend, *, model: str | None = None, approximate: bool = False,
+        ended_at: str | None = None,
+    ) -> None:
         """Record what a step used. `model` is the one that answered, if that is not the one that was asked."""
         usage = spend.usage
         self._db.execute(
             "UPDATE run_steps SET ended_at = ?, calls = ?, input = ?, output = ?, cache_read = ?, cache_write_5m = ?,"
             " cache_write_1h = ?, cost_usd = ?, approximate = ?, model = COALESCE(?, model) WHERE id = ?",
-            (_now(), spend.calls, usage.input, usage.output, usage.cache_read, usage.cache_write_5m,
+            (ended_at or _now(), spend.calls, usage.input, usage.output, usage.cache_read, usage.cache_write_5m,
              usage.cache_write_1h, spend.cost_usd, int(approximate), model, step_id),
         )
 

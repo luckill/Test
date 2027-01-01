@@ -265,8 +265,9 @@ ticket has one of the `skip_labels`.
   codes it again. A feature without acceptance criteria in its description gets a
   new draft to approve first.
 - **Temporary failures**, such as a lost connection, are retried up to three
-  times in all. Coding that was cut off because taskbot stopped starts again when
-  it is next run. Each attempt has the full time and cost limit.
+  times in all. Coding that was cut off because taskbot stopped
+  [goes on](#going-on-after-an-interruption) when it is next run, which counts as one
+  of the three.
 - **Earlier work** in the ticket's folder is moved to `PAY-123.previous`, which
   replaces what was there.
 
@@ -300,7 +301,7 @@ test = ".venv/bin/python -m pytest"
 ```
 
 ```sh
-.venv/bin/taskbot work PAY-123
+.venv/bin/taskbot work PAY-123           # goes on if it was interrupted
 .venv/bin/taskbot work PAY-123 --fresh   # delete the earlier try and start again
 ```
 
@@ -327,6 +328,27 @@ the ticket. They do not stop you from submitting.
 One ticket may take 30 minutes and $5 of Claude's time, the review included, unless `[work]` says
 otherwise. The cost is Claude Code's own estimate at list prices, so the limit
 can be passed by a little.
+
+### Going on after an interruption
+
+What has been done is saved after every step (`taskbot/progress.py`). If taskbot, or
+the computer, stops in the middle, the work goes on when taskbot runs again:
+
+| Stopped during | It goes on by |
+| --- | --- |
+| Cloning or `setup` | Starting again. Nothing was spent on coding yet. |
+| Coding | Opening the same Claude conversation again, with the files as they were. |
+| The tests | Running them again on the same change. |
+| The review | Reviewing again. Nothing is coded again. |
+| Opening the pull request | Doing what is left. |
+
+The same happens when Claude can't be reached while it is coding. Time and money that were
+already used count toward the limits, and the time in between does not. The work
+starts again if what was saved is damaged, if you hand the ticket over again, or
+with `--fresh`.
+
+If taskbot was killed, Claude may have been left running. That is stopped before the
+work goes on.
 
 **What is kept of a run.** Every run is recorded in the database with its steps,
 tokens, cost and outcome. Its full trace, which is every message, command and

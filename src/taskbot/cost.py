@@ -131,27 +131,63 @@ def reported_spend(calls: int, by_model: dict[str, dict[str, Any]], cost_usd: fl
 def session_spend(file: Path) -> Spend:
     """What a Claude Code session used in all, from the file it is saved in.
 
-    Claude Code adds up a session when it closes, and again each time the
+    Claude Code saves a total when it closes a session, and again each time the
     session is continued and closed. What came after the last total is added
     from the messages. That leaves out a reply that was cut off and some small
     calls Claude Code makes for itself, so it is a little low.
+
+    A session that was killed has no total for its last part. Claude Code does
+    not know of that part when the session is continued, so the next total
+    leaves it out. The messages show it, and then they are what counts.
     """
-    total, messages, calls = Spend(), {}, set()
+    used, messages, calls = Spend(), {}, set()
+    total = Spend()
+    for row in _rows(file):
+        if row["type"] == "assistant":
+            message = row["message"]
+            # A message has a row for each of its parts, all with the usage of the whole message.
+            messages[message["id"]] = call_spend(message["model"], message["usage"])
+            calls.add(message["id"])
+        else:
+            closed = _total(row)
+            used += _larger(closed - total, sum(messages.values(), Spend()))
+            total, messages = closed, {}
+    used = sum(messages.values(), used)
+    return Spend(len(calls), used.usage, used.cost_usd)
+
+
+def session_total(file: Path) -> Spend:
+    """The last total Claude Code saved for a session. It goes on counting from there."""
+    totals = [_total(row) for row in _rows(file) if row["type"] == "cost-state"]
+    return totals[-1] if totals else Spend()
+
+
+def _rows(file: Path) -> list[dict[str, Any]]:
+    """The rows of a session file that say what was used."""
+    found = []
     for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
             if row["type"] == "assistant" and row["message"]["model"] != "<synthetic>":  # one by Claude Code itself
-                # A message has a row for each of its parts, all with the usage of the whole message.
-                message = row["message"]
-                messages[message["id"]] = call_spend(message["model"], message["usage"])
-                calls.add(message["id"])
+                row["message"]["id"], row["message"]["usage"]
             elif row["type"] == "cost-state":
-                cost = None if row.get("hasUnknownModelCost") else row["totalCostUSD"]
-                total, messages = reported_spend(0, row["modelUsage"], cost), {}
+                row["totalCostUSD"], row["modelUsage"]
+            else:
+                continue
+            found.append(row)
         except (ValueError, KeyError, TypeError, AttributeError):
             continue  # some other row, or one that was only partly written
-    total = sum(messages.values(), total)
-    return Spend(len(calls), total.usage, total.cost_usd)
+    return found
+
+
+def _total(row: dict[str, Any]) -> Spend:
+    return reported_spend(0, row["modelUsage"], None if row.get("hasUnknownModelCost") else row["totalCostUSD"])
+
+
+def _larger(one: Spend, other: Spend) -> Spend:
+    if one.cost_usd is None or other.cost_usd is None:
+        return max(one, other, key=lambda spend: spend.usage.output)
+    return max(one, other, key=lambda spend: spend.cost_usd)
 
 
 def _usage(api_usage: Any) -> Usage:

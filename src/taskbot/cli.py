@@ -137,6 +137,9 @@ def work_on(ticket_key: str, config: Config, fresh: bool) -> int:
     except (WorkError, AgentError, SandboxError) as error:
         print(f"{ticket_key}: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print(f"Stopped. To go on from here: taskbot work {ticket_key}", file=sys.stderr)
+        return 130
     finally:
         store.close()
     print(f"\n{result.diff}\n\n{result.summary}\n\n{result.diff_stat}\n")

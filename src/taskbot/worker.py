@@ -13,8 +13,8 @@ A job goes through these states, saved in the database:
            any state -> failing    -> failed     the ticket is told and moves to "Needs info"
                      -> cancelled                the ticket was moved or handed over again
 
-Coding that was cut off, because the service stopped, starts again. The later
-states only finish what is left, so nothing is coded or posted twice.
+Coding that was cut off, because the service stopped, goes on where it was. The
+later states only finish what is left, so nothing is coded or posted twice.
 """
 
 from __future__ import annotations
@@ -32,12 +32,13 @@ from .config import Column, Config
 from .github import GitHubClient, GitHubError
 from .jira import JiraClient, JiraError
 from .lock import try_lock
+from .progress import Progress
 from .sandbox import SandboxError
 from .store import Job, JobState, RunOutcome, Store
 from .submit import submit
 from .task import TaskStatus
 from .trace import close_interrupted
-from .work import Finished, TemporaryError, WorkError, Workspace, finished_file, ticket_lock, work
+from .work import Finished, TemporaryError, WorkError, Workspace, finished_file, progress_file, ticket_lock, work
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class Worker:
         self._work, self._submit, self._now = work, submit, now
 
     def recover(self) -> None:
-        """Queue the coding that an earlier run of the service did not finish."""
+        """Queue the coding that an earlier run of the service did not finish, to go on with it."""
         for run in self._store.list_runs():
             if run.outcome is None:
                 with try_lock(ticket_lock(self._config, run.ticket_key)) as alone:
@@ -85,7 +86,7 @@ class Worker:
             if job.attempts >= ATTEMPTS:
                 self._fail(job, "taskbot was stopped each time while it worked on this.", attempts=job.attempts)
             else:
-                log.info("%s: coding was interrupted and will start again", job.ticket_key)
+                log.info("%s: coding was interrupted and will go on", job.ticket_key)
                 self._store.update_job(job.id, JobState.QUEUED, attempts=job.attempts)
 
     def step(self) -> bool:
@@ -234,10 +235,14 @@ class Worker:
     def _keep_earlier_work(self, job: Job) -> None:
         """Move the ticket's folder aside, because someone may have worked in it.
 
-        What this job's own earlier attempt left unfinished is not kept.
+        What this job's own earlier attempt left is not moved: the work goes on
+        from it, or starts again in its place.
         """
         ticket_key = job.ticket_key
         space = Workspace(self._config.work_folder / ticket_key)
+        progress = Progress.load(progress_file(space))
+        if progress and progress.job_id == job.id:
+            return
         if not space.root.exists() or (job.attempts and not finished_file(space).exists()):
             return
         kept = Workspace(space.root.with_name(f"{ticket_key}.previous"))

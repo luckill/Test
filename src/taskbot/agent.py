@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .cost import Spend, reported_spend, session_spend
+from .cost import Spend, reported_spend, session_spend, session_total
 from .sandbox import Sandbox
 from .trace import session_files
 
@@ -108,7 +108,7 @@ async def _run_agent(
     )
     # Claude Code reports a session as a whole, so what it used earlier is taken off.
     before = {file: session_spend(file) for file in session_files(state)}
-    earlier = sum((spend for file, spend in before.items() if file.stem == session_id), Spend())
+    earlier = next((session_total(file) for file in before if file.stem == session_id), Spend())
     result, calls, stopped, temporary = None, set(), None, False
     try:
         async with asyncio.timeout(timeout):
@@ -128,7 +128,7 @@ async def _run_agent(
             False, stopped or "Claude Code ended without a result", session_id, spend.cost_usd or 0.0,
             temporary=temporary or stopped is None, spend=spend, approximate=True,
         )
-    spend = reported_spend(len(calls) + earlier.calls, result.model_usage or {}, result.total_cost_usd) - earlier
+    spend = reported_spend(len(calls), result.model_usage or {}, result.total_cost_usd) - earlier
     timed_out = stopped is not None and not temporary
     return AgentResult(
         ok=result.subtype == "success" and not result.is_error and not timed_out,

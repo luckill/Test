@@ -77,6 +77,8 @@ class Sandbox:
     # Whether commands may start and call servers on this computer. This covers every
     # local server: the sandbox does not reliably single out one port.
     localhost: bool = False
+    # A folder to note running commands in, so that they can be found if the service is killed.
+    running: Path | None = None
 
     def run(self, command: str, timeout: float, network: bool = False) -> CommandResult:
         """Run a shell command. stdout and stderr come back together."""
@@ -97,6 +99,10 @@ class Sandbox:
         # The command has a session of its own, so it would outlive the service.
         stop = partial(_kill_group, process)
         atexit.register(stop)
+        note = self.running / str(process.pid) if self.running else None
+        if note:
+            self.running.mkdir(parents=True, exist_ok=True)
+            note.touch()
         exit_code = None
         try:
             output, _ = process.communicate(timeout=max(timeout, 0.1))
@@ -108,6 +114,8 @@ class Sandbox:
             # Nothing the command left behind keeps running.
             stop()
             atexit.unregister(stop)
+            if note:
+                note.unlink(missing_ok=True)
         text = output.decode("utf-8", "replace")
         if len(text) > MAX_OUTPUT:
             text = f"[{len(text) - MAX_OUTPUT} earlier characters left out]\n{text[-MAX_OUTPUT:]}"

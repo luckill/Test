@@ -10,12 +10,14 @@ from __future__ import annotations
 import logging
 import shutil
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 from .config import Config
 from .cost import Spend, session_spend
-from .store import RunOutcome, StepKind, Store, StoredTask
+from .leftovers import stop_leftovers
+from .store import Run, RunOutcome, StepKind, Store, StoredTask
 
 log = logging.getLogger(__name__)
 
@@ -34,14 +36,23 @@ class StepRecord:
 
 
 class RunRecord:
-    def __init__(self, store: Store, config: Config, task: StoredTask, state: Path, job_id: int | None):
+    """The record of a run. `run_id` names an interrupted one to go on with."""
+
+    def __init__(
+        self, store: Store, config: Config, task: StoredTask, state: Path, job_id: int | None, run_id: int | None = None
+    ):
         self._store, self._source, self._ticket_key = store, task.task.source, task.task.ticket_key
         self._state = state
-        self._files = 0
+        self.job_id = job_id
         self.tries = self.review_fixes = 0
-        self.id = store.start_run(self._source, self._ticket_key, job_id)
+        if run_id is None:
+            self.id = store.start_run(self._source, self._ticket_key, job_id)
+        else:
+            self.id = run_id
+            store.reopen_run(run_id)
         self._folder = config.trace_folder / self._ticket_key / f"run-{self.id}"
         store.set_run_trace(self.id, str(self._folder))
+        self._files = len(list(self._folder.glob("[0-9]*-*")))  # those of the part before the interruption
 
     @contextmanager
     def step(self, kind: StepKind, model: str) -> Iterator[StepRecord]:
@@ -74,11 +85,26 @@ def close_interrupted(store: Store, config: Config, ticket_key: str) -> None:
     for run in store.list_runs(ticket_key):
         if run.outcome is None:
             log.info("%s: run %d was interrupted", ticket_key, run.id)
-            _close(store, run.id, ticket_key, config.work_folder / ticket_key / "claude", Path(run.trace or ""))
-            store.finish_run(run.id, RunOutcome.INTERRUPTED)
+            root = config.work_folder / ticket_key
+            stop_leftovers(root)
+            ended_at = _last_sign_of_life(run, root, store)
+            _close(store, run.id, ticket_key, root / "claude", Path(run.trace or ""), ended_at)
+            store.finish_run(run.id, RunOutcome.INTERRUPTED, ended_at=ended_at)
 
 
-def _close(store: Store, run_id: int, ticket_key: str, state: Path, folder: Path) -> None:
+def _last_sign_of_life(run: Run, root: Path, store: Store) -> str:
+    """About when a run was cut off, going by what it wrote last."""
+    times = [run.started_at, *(step.ended_at for step in store.list_steps(run.ticket_key) if step.run_id == run.id and step.ended_at)]
+    for file in (*session_files(root / "claude"), root / "progress.json"):
+        if file.exists():
+            written = datetime.fromtimestamp(file.stat().st_mtime, timezone.utc)
+            times.append(written.isoformat(timespec="seconds"))
+    return max(times)
+
+
+def _close(
+    store: Store, run_id: int, ticket_key: str, state: Path, folder: Path, ended_at: str | None = None
+) -> None:
     """Save what is still to be saved: the sessions, and what a step that did not end has used."""
     _copy_sessions(state, folder)
     steps = [step for step in store.list_steps(ticket_key) if step.run_id == run_id]
@@ -87,7 +113,7 @@ def _close(store: Store, run_id: int, ticket_key: str, state: Path, folder: Path
     known = sum((step.spend for step in steps if step.ended_at and step.kind in (StepKind.CODING, StepKind.REVIEW)), Spend())
     for step in steps:
         if not step.ended_at:
-            store.finish_step(step.id, used - known, approximate=True)
+            store.finish_step(step.id, used - known, approximate=True, ended_at=ended_at)
             used = known  # only one step is open at a time
 
 
