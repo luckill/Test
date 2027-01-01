@@ -65,6 +65,27 @@ needs permission to browse, comment on and transition tickets in the mapped
 projects. Create the token at
 <https://id.atlassian.com/manage-profile/security/api-tokens>.
 
+### Custom endpoint
+
+To send Claude calls through your own proxy or gateway instead of the Claude
+API, set two variables in the environment or in `.env`:
+
+- `ANTHROPIC_BASE_URL` is the proxy's address, written without `/v1` at the
+  end.
+- `ANTHROPIC_AUTH_TOKEN` is the token the proxy expects.
+
+Leave `ANTHROPIC_API_KEY` empty when you use them. If it is set too, it is
+used instead of the token.
+
+```sh
+ANTHROPIC_API_KEY=
+ANTHROPIC_BASE_URL=https://your-proxy.example.com
+ANTHROPIC_AUTH_TOKEN=your-token-here
+```
+
+If the proxy serves a model under another name, set it as `model` under
+`[agent]` in `config.toml`, as shown under [Triage](#triage).
+
 ## Set up Jira
 
 These steps are done by hand in Jira.
