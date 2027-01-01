@@ -1,4 +1,4 @@
-"""Command line: `taskbot run`, `taskbot check`, `taskbot work` and `taskbot submit`."""
+"""Command line: `taskbot run`, `check`, `work`, `submit` and `runs`."""
 
 from __future__ import annotations
 
@@ -17,14 +17,16 @@ import anthropic
 from .agent import AgentError, require_sdk
 from .config import ENV_FILE, Column, Config, ConfigError, load_config, load_env_file
 from .github import GitHubClient, GitHubError
+from .history import runs_report, ticket_report
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
+from .lock import try_lock
 from .sandbox import SandboxError
 from .store import Store, StoredTask
 from .submit import submit
 from .triage import start_work, triage
 from .webhook import PATH, make_server
-from .work import WorkError, work
+from .work import WorkError, ticket_lock, work
 from .worker import Worker, run_forever, run_once, why_not
 
 log = logging.getLogger("taskbot")
@@ -149,6 +151,19 @@ def submit_work(ticket_key: str, config: Config, jira: JiraClient, github: GitHu
     return 0
 
 
+def show_runs(ticket_key: str | None, config: Config) -> None:
+    """Print what was done and what it cost, for every ticket or for one in detail."""
+    def is_running(key: str) -> bool:
+        with try_lock(ticket_lock(config, key)) as free:
+            return not free
+
+    store = Store(config.database_path)
+    try:
+        print(ticket_report(store, ticket_key, is_running) if ticket_key else runs_report(store, is_running))
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="taskbot")
     parser.add_argument("--config", default="config.toml", help="path to the config file")
@@ -161,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     work_parser.add_argument("--fresh", action="store_true", help="delete earlier work on this ticket and start again")
     submit_parser = commands.add_parser("submit", help="open a pull request for a ticket's finished work")
     submit_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
+    runs_parser = commands.add_parser("runs", help="list past runs and what they cost")
+    runs_parser.add_argument("ticket", type=str.upper, nargs="?", help="show this ticket's runs step by step")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -172,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "work":
         return work_on(args.ticket, config, args.fresh)
+    if args.command == "runs":
+        show_runs(args.ticket, config)
+        return 0
     jira = JiraClient(config.jira_base_url, config.jira_email, config.jira_api_token, config.columns)
     github = GitHubClient(config.github_token) if config.github_token else None
 

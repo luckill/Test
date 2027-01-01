@@ -327,7 +327,7 @@ can be passed by a little.
 tokens, cost and outcome. Its full trace, which is every message, command and
 result, goes to `~/.taskbot/traces/PAY-123/run-1` (`traces` under `[work]` changes
 the folder). Traces can quote the ticket, so they stay on this computer. Nothing
-deletes them.
+deletes them. [`taskbot runs`](#what-was-done-and-what-it-cost) lists the runs.
 
 **What is kept out of reach.** Claude's file tools only work inside the clone.
 Every command, the tests included, runs in the macOS sandbox
@@ -371,6 +371,26 @@ prints before you submit.
 
 If you hand the same ticket over again after more work, its pull request is
 updated. A branch that has commits from someone else is left alone.
+
+## What was done and what it cost
+
+```sh
+.venv/bin/taskbot runs            # every run, the latest first
+.venv/bin/taskbot runs PAY-123    # one ticket, step by step, with its tokens and traces
+```
+
+```text
+RUN  TICKET   STARTED              TIME   COST  OUTCOME
+  3  PAY-124  2027-01-02 09:14   6m 02s  $0.88  failed: the tests still fail after 3 tries
+  2  PAY-123  2027-01-02 09:02   2m 31s  $0.35  pull request 9
+
+Total: 2 runs, $1.23
+```
+
+A run's cost includes the planning that led to it. Costs are estimates at list
+prices (`taskbot/cost.py`), so a proxy may charge something else. `~` marks a cost
+that was worked out from a session that was cut off, which is a little low. `?`
+means that a model's price or its tokens are not known.
 
 ## For later phases
 
