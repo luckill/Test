@@ -5,31 +5,38 @@ have to pass before the agent starts and again after it, and they are run here
 rather than taken on the agent's word. When they fail, the agent is shown the
 output and tries again.
 
+What has been done is saved after every step (`taskbot/progress.py`), so work that
+was cut off goes on from there instead of being paid for again.
+
 Nothing leaves this computer here: `taskbot/submit.py` pushes the result.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import subprocess
-import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
 from .agent import AgentResult
 from .coder import write_code
-from .config import Config
+from .config import Config, RepoConfig
+from .cost import Spend, session_spend
+from .leftovers import running_folder
 from .lock import try_lock
+from .progress import Progress, Version
 from .readiness import render_task
 from .review import Review, review_change
 from .sandbox import Sandbox
-from .store import Store, StoredTask
+from .store import RunOutcome, StepKind, Store, StoredTask
 from .task import TaskStatus
+from .trace import RunRecord, close_interrupted, session_files
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +71,7 @@ class WorkResult:
     tries: int
     cost_usd: float
     review_passed: bool  # also True when the review is turned off
+    run_id: int
 
 
 @dataclass(frozen=True)
@@ -91,7 +99,7 @@ class Workspace:
     def sandbox(self, localhost: bool = False) -> Sandbox:
         return Sandbox(
             folder=self.repo, home=self.root / "home", temp=self.root / "tmp",
-            read_only=(self.git_dir, self.repo / ".git"), localhost=localhost,
+            read_only=(self.git_dir, self.repo / ".git"), localhost=localhost, running=running_folder(self.root),
         )
 
     def git(self, *args: str, extra_env: Mapping[str, str] | None = None) -> str:
@@ -111,6 +119,7 @@ class Finished:
     summary: str  # for the ticket
     test_command: str
     review: str = ""  # what the review found, for the ticket
+    run_id: int | None = None  # the run it came from
 
     def save(self, space: Workspace) -> None:
         finished_file(space).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
@@ -127,6 +136,10 @@ def finished_file(space: Workspace) -> Path:
     return space.root / "finished.json"
 
 
+def progress_file(space: Workspace) -> Path:
+    return space.root / "progress.json"
+
+
 def work(
     ticket_key: str,
     config: Config,
@@ -134,29 +147,108 @@ def work(
     *,
     fresh: bool = False,
     remote: str | None = None,
+    job_id: int | None = None,
     coder: Callable[..., AgentResult] = write_code,
     reviewer: Callable[..., Review] = review_change,
 ) -> WorkResult:
-    """Implement a task whose plan is ready. Raises WorkError when that fails."""
-    with try_lock(config.work_folder / f"{ticket_key}.lock") as alone:
+    """Implement a task whose plan is ready. Raises WorkError when that fails.
+
+    Work that was interrupted goes on where it stopped. With `fresh`, it only
+    does so for the job it belongs to, and is deleted otherwise.
+    """
+    with try_lock(ticket_lock(config, ticket_key)) as alone:
         if not alone:
             raise TemporaryError(f"{ticket_key} is already being worked on")
-        return _work(ticket_key, config, store, fresh, remote, coder, reviewer)
+        close_interrupted(store, config, ticket_key)
+        task, repo, space, progress = _prepare(ticket_key, config, store, fresh, job_id)
+        if progress:
+            log.info("%s: going on with the work that was interrupted", ticket_key)
+        record = RunRecord(store, config, task, space.state, job_id, progress.run_id if progress else None)
+        try:
+            result = _work(task, repo, space, config, record, progress, remote, coder, reviewer)
+        except Exception as error:
+            record.finish(RunOutcome.FAILED, str(error) or type(error).__name__)
+            if not isinstance(error, TemporaryError):
+                progress_file(space).unlink(missing_ok=True)  # going on would only fail again
+            raise
+        except BaseException:  # stopped by the person or the system
+            record.finish(RunOutcome.INTERRUPTED)
+            raise
+        record.finish(RunOutcome.CODED)
+        return result
 
 
-def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: str | None, coder, reviewer) -> WorkResult:
+def ticket_lock(config: Config, ticket_key: str) -> Path:
+    """Held by whoever works in the ticket's folder."""
+    return config.work_folder / f"{ticket_key}.lock"
+
+
+def _prepare(
+    ticket_key: str, config: Config, store: Store, fresh: bool, job_id: int | None
+) -> tuple[StoredTask, RepoConfig, Workspace, Progress | None]:
+    """Check that the work can start, and find what there is to go on with or clear its place."""
     task = _planned_task(ticket_key, store)
     repo = config.repos.get(task.task.repo)
     if repo is None:
         raise WorkError(f'add a [repos."{task.task.repo}"] section with a test command to the config file')
 
     space = Workspace(config.work_folder / ticket_key)
-    if space.root.exists():
-        if not fresh:
-            raise WorkError(f"{space.root} already has work in it. Use --fresh to delete it and start again")
-        shutil.rmtree(space.root)
-    branch = f"taskbot/{ticket_key}"
-    base = _clone(space, remote or f"https://github.com/{task.task.repo}.git", branch)
+    if not space.root.exists():
+        return task, repo, space, None
+    progress = Progress.load(progress_file(space))
+    if progress and progress.task == _fingerprint(task) and any(run.id == progress.run_id for run in store.list_runs(ticket_key)):
+        ours = progress.job_id == job_id if job_id is not None else not fresh and progress.result is None
+        if ours and _restore(space, progress):
+            return task, repo, space, progress
+    if not fresh:
+        raise WorkError(f"{space.root} already has work in it. Use --fresh to delete it and start again")
+    shutil.rmtree(space.root)
+    return task, repo, space, None
+
+
+def _fingerprint(task: StoredTask) -> str:
+    """Changes when the task or its plan does."""
+    return hashlib.sha256(json.dumps([task.task.to_dict(), task.plan], sort_keys=True).encode()).hexdigest()
+
+
+def _restore(space: Workspace, progress: Progress) -> bool:
+    """Put the ticket's folder in the state that `progress` describes. Returns False when that can't be done."""
+    if progress.result:
+        return True
+    talked = {file.stem: file for file in session_files(space.state) if session_spend(file).calls}
+    if progress.session_id is None and talked and not progress.version and progress.attempt == 1:
+        # It was cut off in the first session, before its id was known. There are no others yet.
+        progress.session_id = max(talked, key=lambda name: talked[name].stat().st_mtime)
+    if progress.session_id not in talked:
+        if progress.version or progress.coded or progress.attempt > 1:
+            return False  # what Claude would go on from is gone
+        progress.session_id = None
+    try:
+        for lock in space.git_dir.rglob("*.lock"):
+            lock.unlink()  # left by a git that was cut off
+        space.git("reset", "--quiet", "--soft", progress.base)
+        being_coded = progress.prompt is not None and progress.coded is None
+        good = None if being_coded else progress.coded or progress.version
+        if good:
+            # What tests or a reviewer's commands were in the middle of is undone. Ignored files stay.
+            space.git("read-tree", "--reset", "-u", good.tree)
+            space.git("clean", "--quiet", "-d", "--force")
+    except (WorkError, OSError) as error:
+        log.warning("%s: the interrupted work can't be used: %s", space.root.name, error)
+        return False
+    # The part that was cut off was paid for and took time as well.
+    progress.spent = max(progress.spent, sum(session_spend(file).cost_usd or 0 for file in talked.values()))
+    last = max((file.stat().st_mtime for file in talked.values()), default=0)
+    progress.seconds += max(0.0, last - progress.saved_at)
+    return True
+
+
+def _start(
+    task: StoredTask, repo: RepoConfig, space: Workspace, record: RunRecord, job_id: int | None, remote: str | None
+) -> Progress:
+    """Make the clone, and check that the tests pass in it."""
+    ticket_key = task.task.ticket_key
+    base = _clone(space, remote or f"https://github.com/{task.task.repo}.git", _branch(ticket_key))
     log.info("%s: cloned %s into %s", ticket_key, task.task.repo, space.repo)
 
     sandbox = space.sandbox(repo.localhost)
@@ -168,32 +260,60 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
     _require(sandbox.run(repo.test, TEST_TIMEOUT), "the tests already fail before any change")
     if space.git("status", "--porcelain", "--ignore-submodules=all"):
         raise WorkError("setup or the tests leave files behind that git does not ignore. Add them to .gitignore first")
+    return Progress(progress_file(space), _fingerprint(task), record.id, job_id, base)
 
-    limits = _Limits(time.monotonic() + config.max_minutes * 60, config.max_cost_usd)
-    coding = _Coding(ticket_key, space, sandbox, base, repo.test, config.model, limits, coder)
-    version, fixes = coding.run(_first_prompt(task, repo.test)), 0
-    review, earlier, problem = None, None, None
+
+def _branch(ticket_key: str) -> str:
+    return f"taskbot/{ticket_key}"
+
+
+def _work(
+    task: StoredTask, repo: RepoConfig, space: Workspace, config: Config, record: RunRecord,
+    interrupted: Progress | None, remote: str | None, coder, reviewer,
+) -> WorkResult:
+    ticket_key, branch = task.task.ticket_key, _branch(task.task.ticket_key)
+    progress = interrupted or _start(task, repo, space, record, record.job_id, remote)
+    record.tries, record.review_fixes = progress.test_runs, progress.fixes
+    if progress.result:  # it was cut off after the last step
+        return WorkResult(**{**progress.result, "folder": space.repo})
+
+    base = progress.base
+    limits = _Limits(config.max_minutes * 60, config.max_cost_usd, progress)
+    coding = _Coding(ticket_key, space, space.sandbox(repo.localhost), repo.test, config.model, limits, coder, record, progress,
+                     resumed=interrupted is not None and progress.prompt is not None and progress.coded is None)
+    if progress.version is None:
+        progress.version = coding.run(_first_prompt(task, repo.test))
+        progress.save()
+    problem = None
     while config.review_rounds:
-        log.info("%s: reviewing the change", ticket_key)
         try:
-            review = _review(task, version, coding, reviewer, earlier)
-            if review.error or not review.blocking or fixes == config.review_rounds:
-                break
-            log.info("%s: the review found %d blocking problem(s)", ticket_key, len(review.blocking))
-            fixes += 1
-            fixed = coding.run(_fix_prompt(review))
+            if progress.prompt is None:  # otherwise it was cut off while the findings were being fixed
+                if progress.review is None:
+                    log.info("%s: reviewing the change", ticket_key)
+                    progress.review = _review(task, coding, reviewer)
+                    progress.save()
+                review = progress.review
+                if review.error or not review.blocking or progress.fixes >= config.review_rounds:
+                    break
+                log.info("%s: the review found %d blocking problem(s)", ticket_key, len(review.blocking))
+                progress.fixes += 1
+                record.review_fixes = progress.fixes
+            fixed = coding.run(_fix_prompt(progress.review))
         except WorkError as error:
             # A version whose tests pass is worth more than an unfinished fix.
             problem = str(error).splitlines()[0]
             break
-        if fixed.tree == version.tree:
-            version = fixed  # Nothing was changed, only answered, so there is nothing new to review.
-            break
-        version, earlier, review = fixed, (review, fixed.message), None
+        unchanged = fixed.tree == progress.version.tree
+        progress.version = fixed
+        if unchanged:
+            break  # Nothing was changed, only answered, so there is nothing new to review.
+        progress.earlier, progress.review = progress.review, None
+        progress.save()
 
+    version, review = progress.version, progress.review
     space.git("read-tree", version.tree)
     title, description, summary = _closing_message(ticket_key, version.message)
-    notes = _review_notes(review, fixes, problem, enabled=config.review_rounds > 0)
+    notes = _review_notes(review, progress.fixes, problem, enabled=config.review_rounds > 0)
     space.git(*AUTHOR, "commit", "--quiet", "--no-gpg-sign", "-m", title)
     if not problem:  # otherwise the unfinished fix is left there to look at
         space.git("reset", "--quiet", "--hard", "HEAD")
@@ -202,43 +322,42 @@ def _work(ticket_key: str, config: Config, store: Store, fresh: bool, remote: st
         base_branch=space.git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/"),
         commit=space.git("rev-parse", "HEAD"),
         title=title, description=description, summary=summary, test_command=repo.test, review=notes,
+        run_id=record.id,
     )
     finished.save(space)
-    return WorkResult(
+    diff = space.git(*DIFF, base, "HEAD")
+    record.save("change.diff", diff)
+    result = WorkResult(
         folder=space.repo,
         branch=branch,
         commit=finished.commit[:7],
         summary=f"{title}\n\n{description}\n\n{summary}",
         review=notes,
         diff_stat=space.git(*DIFF, "--stat", base, "HEAD"),
-        diff=space.git(*DIFF, base, "HEAD"),
-        tries=coding.tries,
-        cost_usd=limits.spent,
+        diff=diff,
+        tries=progress.tries,
+        cost_usd=progress.spent,
         review_passed=not config.review_rounds or (review is not None and not review.error and not review.blocking),
+        run_id=record.id,
     )
+    progress.result = {**asdict(result), "folder": str(result.folder)}
+    progress.save()
+    return result
 
 
 @dataclass
 class _Limits:
-    """What is left of the time and money for one ticket, for every agent run together."""
+    """The time and money for one ticket, for every agent run together."""
 
-    deadline: float
+    max_seconds: float
     max_cost_usd: float
-    spent: float = 0.0
+    progress: Progress
 
     def left(self, doing: str) -> tuple[float, float]:
-        budget, seconds = self.max_cost_usd - self.spent, self.deadline - time.monotonic()
+        budget, seconds = self.max_cost_usd - self.progress.spent, self.max_seconds - self.progress.used_seconds()
         if budget <= 0 or seconds <= 0:
             raise WorkError(f"the {'cost' if budget <= 0 else 'time'} limit was reached {doing}")
         return budget, seconds
-
-
-@dataclass(frozen=True)
-class _Version:
-    """A state of the change whose tests passed."""
-
-    tree: str  # git's id for the files
-    message: str  # what the agent said about it
 
 
 @dataclass
@@ -248,48 +367,88 @@ class _Coding:
     ticket_key: str
     space: Workspace
     sandbox: Sandbox
-    base: str
     test: str
     model: str
     limits: _Limits
     coder: Callable[..., AgentResult]
-    session_id: str | None = None
-    tries: int = 0
+    record: RunRecord
+    progress: Progress
+    resumed: bool = False  # whether the agent was cut off in the middle of its work
 
-    def run(self, prompt: str) -> _Version:
-        """Have the agent do what the prompt asks, until the tests pass."""
-        for attempt in range(1, RETRIES + 2):
-            budget, seconds = self.limits.left(f"before the tests passed. The unfinished change is in {self.space.repo}")
-            self.tries += 1
-            log.info("%s: Claude is working (try %d of %d)", self.ticket_key, attempt, RETRIES + 1)
-            coded = self.coder(prompt, self.sandbox, self.space.state, self.model, budget, seconds, self.session_id)
-            self.limits.spent += coded.cost_usd
-            self.session_id = coded.session_id
-            if not coded.ok:
-                error = TemporaryError if coded.temporary else WorkError
-                raise error(f"Claude stopped: {coded.text}. Any unfinished change is in {self.space.repo}")
+    def run(self, prompt: str) -> Version:
+        """Have the agent do what the prompt asks, until the tests pass. A round that was cut off goes on instead.
 
-            # Staged before the tests run, so files the tests write are not committed.
-            self.space.git("add", "--all")
-            if _embeds_repository(self.space):
-                raise WorkError(f"the change contains a git repository of its own. It is in {self.space.repo}")
-            tree = self.space.git("write-tree")
-            if tree == self.space.git("rev-parse", f"{self.base}^{{tree}}"):
-                raise WorkError(f"Claude changed nothing. It said:\n\n{coded.text}")
+        The round is over in `progress` then, and it is for the caller to save that with what follows from it.
+        """
+        progress = self.progress
+        if progress.prompt is None:
+            progress.prompt, progress.attempt = prompt, 1
+            progress.save()
+        while True:
+            if progress.coded is None:
+                self._code()
             log.info("%s: running the tests", self.ticket_key)
             tests = self.sandbox.run(self.test, TEST_TIMEOUT)
+            progress.test_runs += 1
+            self.record.tries = progress.test_runs
+            ended, output = f"exit code {tests.exit_code}", tests.output
+            if tests.exit_code is None:
+                ended = f"stopped: the tests took longer than {TEST_TIMEOUT // 60} minutes"
+                output = f"{output}\n\n{ended}".strip()
+            self.record.save("tests.txt", f"$ {self.test}\n{ended}\n\n{tests.output}")
+            coded, progress.coded = progress.coded, None
             if tests.ok:
-                return _Version(tree, coded.text)
+                progress.prompt = None
+                return coded
             log.info("%s: the tests failed", self.ticket_key)
-            prompt = _retry_prompt(self.test, tests.output)
-        raise WorkError(f"the tests still fail after {attempt} tries. The change is in {self.space.repo}\n\n{tests.output}")
+            if progress.attempt > RETRIES:
+                raise WorkError(f"the tests still fail after {progress.attempt} tries. "
+                                f"The change is in {self.space.repo}\n\n{output}")
+            progress.prompt = _retry_prompt(self.test, output)
+            progress.attempt += 1
+            progress.save()
+
+    def _code(self) -> None:
+        """Put the agent to work on the prompt, and keep what it made of it."""
+        progress = self.progress
+        budget, seconds = self.limits.left(f"before the tests passed. The unfinished change is in {self.space.repo}")
+        prompt = _go_on_prompt(progress.prompt) if self.resumed and progress.session_id else progress.prompt
+        self.resumed = False
+        log.info("%s: Claude is working (try %d of %d)", self.ticket_key, progress.attempt, RETRIES + 1)
+        self.record.save("coding-prompt.md", prompt)
+        with self.record.step(StepKind.CODING, self.model) as step:
+            coded = self.coder(prompt, self.sandbox, self.space.state, self.model, budget, seconds, progress.session_id)
+            step.spend, step.approximate = coded.spend or Spend(cost_usd=coded.cost_usd), coded.approximate
+        progress.tries += 1
+        progress.spent += coded.cost_usd
+        progress.session_id = coded.session_id
+        progress.save()
+        if not coded.ok:
+            error = TemporaryError if coded.temporary else WorkError
+            raise error(f"Claude stopped: {coded.text}. Any unfinished change is in {self.space.repo}")
+
+        # Staged before the tests run, so files the tests write are not committed.
+        self.space.git("add", "--all")
+        if _embeds_repository(self.space):
+            raise WorkError(f"the change contains a git repository of its own. It is in {self.space.repo}")
+        tree = self.space.git("write-tree")
+        if tree == self.space.git("rev-parse", f"{progress.base}^{{tree}}"):
+            raise WorkError(f"Claude changed nothing. It said:\n\n{_PULL_REQUEST.sub('', coded.text).strip()}")
+        progress.coded = Version(tree, coded.text)
+        progress.save()
 
 
-def _review(task: StoredTask, version: _Version, coding: _Coding, reviewer, earlier) -> Review:
+def _review(task: StoredTask, coding: _Coding, reviewer) -> Review:
+    progress = coding.progress
     budget, seconds = coding.limits.left("before the change was reviewed")
-    diff = coding.space.git(*DIFF, coding.base, version.tree)
-    review = reviewer(task, diff, coding.sandbox, coding.space.state, coding.model, budget, seconds, earlier)
-    coding.limits.spent += review.cost_usd
+    diff = coding.space.git(*DIFF, progress.base, progress.version.tree)
+    earlier = (progress.earlier, progress.version.message) if progress.earlier else None
+    with coding.record.step(StepKind.REVIEW, coding.model) as step:
+        review = reviewer(task, diff, coding.sandbox, coding.space.state, coding.model, budget, seconds, earlier)
+        step.spend, step.approximate = review.spend or Spend(cost_usd=review.cost_usd), review.approximate
+    found = [f"- {'Blocking' if finding.blocking else 'Minor'}: {finding}" for finding in review.findings]
+    coding.record.save("review.md", review.error or "\n".join(found) or "Nothing was found.")
+    progress.spent += review.cost_usd
     return review
 
 
@@ -377,6 +536,14 @@ def _first_prompt(task: StoredTask, test_command: str) -> str:
     return (
         f"Implement this task.\n\n{render_task(task.task)}\n\n<plan>\n{task.plan}\n</plan>\n\n"
         f"The repository's tests are run with `{test_command}`. They pass now, and they have to pass when you finish."
+    )
+
+
+def _go_on_prompt(prompt: str) -> str:
+    return (
+        "You were cut off while you worked on this, and now you can go on. The files are as you left them. A command or "
+        "an edit that you had just started may have been done, done in part or not done, so check that first. Then "
+        f"finish what you were asked:\n\n<request>\n{prompt}\n</request>"
     )
 
 

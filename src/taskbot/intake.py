@@ -6,8 +6,10 @@ import logging
 from enum import StrEnum
 from typing import Callable, Mapping, Sequence
 
+import anthropic
+
 from .config import Column, Config
-from .jira import Comment, JiraClient, Ticket
+from .jira import Comment, JiraClient, JiraError, Ticket
 from .store import Handoff, Store
 from .story import parse_story
 from .task import Task, TaskStatus, TaskType
@@ -18,6 +20,8 @@ SOURCE = "jira"
 RECEIVED_COMMENT = "Task received"
 # Used for a Jira work type the config does not map.
 FALLBACK_TYPE = TaskType.CHORE
+# The ticket is told after this many failures in a row, so that a short outage passes without a comment.
+FAILURES_BEFORE_COMMENT = 3
 
 # What happens to a task after it is recorded: called with the task and the
 # id of the hand-off. taskbot.triage provides the real one.
@@ -104,6 +108,16 @@ def handle_ticket(
         log.warning("%s: project %s has no repo under [jira.projects]; ignored", ticket.key, ticket.project_key)
         return Outcome.SKIPPED
 
+    try:
+        return _handle_handoff(ticket, jira, store, config, triage)
+    except Exception as error:
+        _count_failure(ticket, error, jira, store)
+        raise
+
+
+def _handle_handoff(
+    ticket: Ticket, jira: JiraClient, store: Store, config: Config, triage: Triage | None
+) -> Outcome:
     handoff_key = (SOURCE, ticket.key, ticket.status_change_id)
     if store.get_handoff(*handoff_key) is None:
         answers = ""
@@ -136,6 +150,41 @@ def handle_ticket(
     if triage and not store.get_handoff(*handoff_key).triaged:
         triage(task, ticket.status_change_id)
     return Outcome(handoff)
+
+
+def _count_failure(ticket: Ticket, error: Exception, jira: JiraClient, store: Store) -> None:
+    """Tell the ticket, once for each hand-off, when handling it keeps failing. It is still tried again."""
+    handoff_key = (SOURCE, ticket.key, ticket.status_change_id)
+    failures = store.count_failure(*handoff_key)
+    if failures < FAILURES_BEFORE_COMMENT or store.has_comment(*handoff_key, "delayed"):
+        return
+    try:
+        comment_id = jira.post_comment(ticket.key, delay_comment(error, failures))
+    except Exception as refused:  # most likely what failed is Jira
+        log.warning("%s: the ticket could not be told about the failure: %s", ticket.key, refused)
+        return
+    store.record_comment(*handoff_key, "delayed", comment_id)
+
+
+def delay_comment(error: Exception, failures: int) -> str:
+    return (
+        f"I have not been able to plan this ticket yet, after {failures} attempts.\n\n"
+        f"Reason: {_reason(error)}\n\n"
+        "You don't need to move the ticket. I will keep trying, and go on as soon as it works."
+    )
+
+
+def _reason(error: Exception) -> str:
+    """What went wrong, for the ticket. Claude's own message stays in the log, as it may be about the account."""
+    if isinstance(error, anthropic.APIConnectionError):
+        return "I can't reach Claude. The service it runs through may be down."
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return f"Claude refused my credentials (error {error.status_code})."
+    if isinstance(error, anthropic.APIStatusError):
+        return f"Claude answered with an error ({error.status_code})."
+    if isinstance(error, JiraError):
+        return f"Jira did not accept a change. {str(error)[:300]}"
+    return f"unexpected error ({type(error).__name__}). The service's log has the details."
 
 
 def poll(

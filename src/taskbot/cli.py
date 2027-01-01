@@ -1,4 +1,4 @@
-"""Command line: `taskbot run`, `taskbot check`, `taskbot work` and `taskbot submit`."""
+"""Command line: `taskbot run`, `check`, `work`, `submit` and `runs`."""
 
 from __future__ import annotations
 
@@ -17,26 +17,31 @@ import anthropic
 from .agent import AgentError, require_sdk
 from .config import ENV_FILE, Column, Config, ConfigError, load_config, load_env_file
 from .github import GitHubClient, GitHubError
+from .history import runs_report, ticket_report
 from .intake import Triage, handle_ticket, poll
 from .jira import JiraClient, JiraError
+from .lock import try_lock
+from .merged import follow_pull_requests
 from .sandbox import SandboxError
 from .store import Store, StoredTask
 from .submit import submit
 from .triage import start_work, triage
 from .webhook import PATH, make_server
-from .work import WorkError, work
+from .work import WorkError, ticket_lock, work
 from .worker import Worker, run_forever, run_once, why_not
 
 log = logging.getLogger("taskbot")
 
 
 def run(
-    config: Config, jira: JiraClient, store: Store, once: bool = False, triage: Triage | None = None
+    config: Config, jira: JiraClient, store: Store, once: bool = False, triage: Triage | None = None,
+    github: GitHubClient | None = None,
 ) -> None:
     """Poll on a timer and, if the webhook is configured, react to deliveries.
 
     All handling happens on this thread. The webhook server only queues keys.
     Without `triage`, tickets are recorded and acknowledged but not assessed.
+    Without `github`, pull requests are not followed to their end.
     """
     signals: queue.Queue[str] = queue.Queue()
     if config.webhook and not once:
@@ -56,6 +61,8 @@ def run(
             if key is None:
                 next_poll = time.monotonic() + config.poll_interval_seconds
                 poll(jira, store, config, triage)
+                if github:
+                    follow_pull_requests(config, jira, store, github)
                 if once:
                     return
             else:
@@ -66,15 +73,24 @@ def run(
                 raise
 
 
-def queue_work(task: StoredTask, config: Config, store: Store, wake: threading.Event) -> None:
-    """Called when a task is ready to implement: hand it to the worker."""
+def queue_work(
+    task: StoredTask, config: Config, store: Store, jira: JiraClient, wake: threading.Event, problem: str | None = None
+) -> str | None:
+    """Called when a task is ready to implement: hand it to the worker.
+
+    Returns why it can't be coded, if it can't. `problem` is one that holds for every ticket.
+    """
     key, repo = task.task.ticket_key, task.task.repo
-    if repo not in config.repos:
-        log.warning('%s: not coded: add a [repos."%s"] section with a test command to the config file', key, repo)
-        return
-    store.add_job(task.task.source, key)
-    log.info("%s: queued for coding", key)
-    wake.set()
+    if problem is None and repo not in config.repos:
+        problem = f'there is no `[repos."{repo}"]` section with a test command in the config file'
+    if problem is None:
+        store.add_job(task.task.source, key)
+        log.info("%s: queued for coding", key)
+        wake.set()
+        return None
+    log.warning("%s: not coded: %s", key, problem)
+    # A ticket that is never to be coded misses nothing.
+    return None if config.skipped_labels(jira.get_ticket(key).labels) else problem
 
 
 def check(config: Config, jira: JiraClient, github: GitHubClient | None = None) -> bool:
@@ -121,6 +137,9 @@ def work_on(ticket_key: str, config: Config, fresh: bool) -> int:
     except (WorkError, AgentError, SandboxError) as error:
         print(f"{ticket_key}: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print(f"Stopped. To go on from here: taskbot work {ticket_key}", file=sys.stderr)
+        return 130
     finally:
         store.close()
     print(f"\n{result.diff}\n\n{result.summary}\n\n{result.diff_stat}\n")
@@ -149,6 +168,19 @@ def submit_work(ticket_key: str, config: Config, jira: JiraClient, github: GitHu
     return 0
 
 
+def show_runs(ticket_key: str | None, config: Config) -> None:
+    """Print what was done and what it cost, for every ticket or for one in detail."""
+    def is_running(key: str) -> bool:
+        with try_lock(ticket_lock(config, key)) as free:
+            return not free
+
+    store = Store(config.database_path)
+    try:
+        print(ticket_report(store, ticket_key, is_running) if ticket_key else runs_report(store, is_running))
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="taskbot")
     parser.add_argument("--config", default="config.toml", help="path to the config file")
@@ -161,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     work_parser.add_argument("--fresh", action="store_true", help="delete earlier work on this ticket and start again")
     submit_parser = commands.add_parser("submit", help="open a pull request for a ticket's finished work")
     submit_parser.add_argument("ticket", type=str.upper, help="the ticket's key, such as PAY-123")
+    runs_parser = commands.add_parser("runs", help="list past runs and what they cost")
+    runs_parser.add_argument("ticket", type=str.upper, nargs="?", help="show this ticket's runs step by step")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -172,6 +206,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "work":
         return work_on(args.ticket, config, args.fresh)
+    if args.command == "runs":
+        show_runs(args.ticket, config)
+        return 0
     jira = JiraClient(config.jira_base_url, config.jira_email, config.jira_api_token, config.columns)
     github = GitHubClient(config.github_token) if config.github_token else None
 
@@ -190,15 +227,17 @@ def main(argv: list[str] | None = None) -> int:
     problem = why_not(config)
     if problem:
         log.warning("coding does not start by itself: %s", problem)
-        assess = partial(assess, start=start_work)
+    if config.automatic:
+        start = partial(queue_work, config=config, store=store, jira=jira, wake=wake, problem=problem)
     else:
-        assess = partial(assess, start=partial(queue_work, config=config, store=store, wake=wake))
-        if not args.once:
-            # A SQLite connection belongs to the thread that opens it.
-            make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
-            threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
+        start = start_work
+    assess = partial(assess, start=start)
+    if not problem and not args.once:
+        # A SQLite connection belongs to the thread that opens it.
+        make_worker = lambda: Worker(config, Store(config.database_path), jira, github)
+        threading.Thread(target=run_forever, args=(make_worker, config, wake), daemon=True).start()
     try:
-        run(config, jira, store, once=args.once, triage=assess)
+        run(config, jira, store, once=args.once, triage=assess, github=github)
         if not problem:
             run_once(Worker(config, store, jira, github), config)
     except KeyboardInterrupt:

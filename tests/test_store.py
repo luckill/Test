@@ -2,7 +2,8 @@ import sqlite3
 
 import pytest
 
-from taskbot.store import Handoff, Store
+from taskbot.cost import Spend, Usage
+from taskbot.store import Handoff, RunOutcome, StepKind, Store
 from taskbot.task import Draft, Task, TaskStatus, TaskType
 
 DRAFT = Draft(
@@ -172,3 +173,46 @@ def test_posted_comments_are_remembered_per_handoff(store):
     assert not store.has_comment("jira", "PAY-1", "102", "questions")
     assert store.bot_comments("jira", "PAY-1") == {"5001": "received", "5002": "questions", "5003": "plan"}
     assert store.bot_comments("jira", "PAY-2") == {}
+
+
+def test_runs_and_their_steps_are_remembered(store):
+    planning = store.start_step("jira", "PAY-1", StepKind.PLAN, "claude-opus-5-5")
+    store.finish_step(planning, Spend(1, Usage(input=5, output=6), 0.01))
+    first = store.start_run("jira", "PAY-1", job_id=7)
+    coding = store.start_step("jira", "PAY-1", StepKind.CODING, "claude-opus-5-5", first)
+    store.set_run_trace(first, "/traces/PAY-1/run-1")
+
+    # What a crash leaves behind: both are there, and neither has ended.
+    [run], [_, step] = store.list_runs(), store.list_steps()
+    assert (run.id, run.job_id, run.outcome, run.ended_at, run.trace) == (first, 7, None, None, "/traces/PAY-1/run-1")
+    assert (step.run_id, step.kind, step.ended_at, step.spend) == (first, StepKind.CODING, None, Spend(cost_usd=None))
+
+    spend = Spend(3, Usage(1, 2, 3, 4, 5), 0.25)
+    store.finish_step(coding, spend, approximate=True)
+    store.finish_run(first, RunOutcome.FAILED, error="the tests still fail", tries=3, review_fixes=1)
+    second = store.start_run("jira", "PAY-2")
+    store.finish_run(second, RunOutcome.CODED)
+    store.set_run_outcome(second, RunOutcome.SUBMITTED, pull_request=9)
+    assert [(run.outcome, run.pull_request) for run in store.list_runs("PAY-2")] == [(RunOutcome.SUBMITTED, 9)]
+
+    assert [run.id for run in store.list_runs()] == [second, first]
+    [run] = store.list_runs("PAY-1")
+    assert (run.outcome, run.error, run.tries, run.review_fixes) == (RunOutcome.FAILED, "the tests still fail", 3, 1)
+    assert run.trace == "/traces/PAY-1/run-1" and run.ended_at
+    assert [(step.run_id, step.spend, step.approximate) for step in store.list_steps("PAY-1")] == [
+        (first, Spend(1, Usage(input=5, output=6), 0.01), False), (first, spend, True),
+    ]
+    assert store.list_steps("PAY-2") == []
+
+
+def test_a_step_with_an_unknown_price_keeps_its_tokens(store):
+    step = store.start_step("jira", "PAY-1", StepKind.PLAN, "my-own-model")
+    store.finish_step(step, Spend(1, Usage(output=6), None))
+    assert store.list_steps()[0].spend == Spend(1, Usage(output=6), None)
+
+
+def test_a_step_remembers_which_model_answered(store):
+    step = store.start_step("jira", "PAY-1", StepKind.PLAN, "claude-opus-5-5")
+    store.finish_step(step, Spend(1), model="claude-opus-4-8")
+    store.drop_step(store.start_step("jira", "PAY-1", StepKind.PLAN, "claude-opus-5-5"))
+    assert [step.model for step in store.list_steps()] == ["claude-opus-4-8"]

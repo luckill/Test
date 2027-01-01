@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .agent import run_agent
+from .cost import Spend
 from .readiness import render_task
 from .sandbox import Sandbox
 from .store import StoredTask
@@ -78,6 +79,8 @@ class Review:
     findings: tuple[Finding, ...] = ()
     cost_usd: float = 0.0
     error: str | None = None  # why there is no review, if it could not be done
+    spend: Spend | None = None  # the cost with its tokens
+    approximate: bool = False
 
     @property
     def blocking(self) -> tuple[Finding, ...]:
@@ -103,13 +106,14 @@ def review_change(
         _prompt(task, diff, earlier), read_only, system_prompt=SYSTEM_PROMPT, state=state, model=model,
         budget_usd=budget_usd, timeout=timeout, edits=False, schema=SCHEMA,
     )
+    spent = {"cost_usd": result.cost_usd, "spend": result.spend, "approximate": result.approximate}
     if not result.ok:
-        return Review(cost_usd=result.cost_usd, error=result.text)
+        return Review(error=result.text, **spent)
     try:
         findings = tuple(Finding(**item) for item in result.data["findings"])
     except (KeyError, TypeError):
-        return Review(cost_usd=result.cost_usd, error="the reviewer gave no usable answer")
-    return Review(findings, result.cost_usd)
+        return Review(error="the reviewer gave no usable answer", **spent)
+    return Review(findings, **spent)
 
 
 def _prompt(task: StoredTask, diff: str, earlier: tuple[Review, str] | None) -> str:

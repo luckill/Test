@@ -33,6 +33,9 @@ class FakeGitHub:
             pull = {**json.loads(body), "number": number, "html_url": f"https://github.com/acme/payments/pull/{number}"}
             self.pulls.append(pull)
             return 201, json.dumps(pull).encode()
+        number = path.removeprefix("/repos/acme/payments/pulls/")
+        if method == "GET" and number.isdigit():
+            return 200, json.dumps({"state": "open", "merged": False, **self.pulls[int(number) - 1]}).encode()
         raise AssertionError((method, path))
 
 

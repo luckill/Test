@@ -1,4 +1,4 @@
-"""The little of the GitHub REST API that opening a pull request needs."""
+"""The little of the GitHub REST API that opening and following a pull request needs."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
@@ -23,6 +24,12 @@ class GitHubError(Exception):
 class PullRequest:
     number: int
     url: str
+
+
+class PullState(StrEnum):
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"  # without being merged
 
 
 class GitHubClient:
@@ -43,6 +50,12 @@ class GitHubClient:
         query = urlencode({"head": f"{repo.split('/')[0]}:{branch}", "state": "open"})
         found = self._request("GET", f"/repos/{repo}/pulls?{query}")
         return PullRequest(found[0]["number"], found[0]["html_url"]) if found else None
+
+    def pull_request_state(self, repo: str, number: int) -> PullState:
+        pull = self._request("GET", f"/repos/{repo}/pulls/{number}")
+        if pull["state"] == "open":
+            return PullState.OPEN
+        return PullState.MERGED if pull["merged"] else PullState.CLOSED
 
     def create_pull_request(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
         created = self._request(

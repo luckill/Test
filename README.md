@@ -2,7 +2,8 @@
 
 Turns Jira tickets into task records for a coding agent, and decides whether
 each one is ready to start. Once a plan is ready it has Claude write the code, and
-opens a pull request for you to review.
+opens a pull request for you to review. Once you merge it, the ticket moves to
+"Done".
 
 When a ticket is dragged to **Ready for agent**, the service stores one task
 record for it and comments "Task received". It then reads the story: a complete
@@ -102,7 +103,7 @@ to move to every other, and map each status to its column.
 | --- | --- | --- |
 | Backlog | You | Not ready for the agent |
 | Ready for agent | You | Hands the ticket to the agent, or approves a plan |
-| Needs info | Agent | The story has gaps, and the questions are in the comments |
+| Needs info | Agent | The agent needs something from you. Its last comment says what |
 | Plan review | Agent | The agent drafted a story and plan and is waiting for approval |
 | In progress | Agent | Work has started |
 | In review | Agent | A pull request is open |
@@ -220,7 +221,8 @@ draft is written once that is answered.
 If the model gives no usable answer, the service says so on the ticket, moves
 it to "Needs info" and does not retry on its own. A failed call to Jira or to
 the Claude API is retried on the next poll, without asking the model again or
-posting a comment twice.
+posting a comment twice. After three failures the ticket gets one comment with the
+reason, and the retries go on.
 
 "Starts work" means the task is marked `in_progress` and queued for
 [coding](#automatic-coding).
@@ -242,12 +244,15 @@ It does what [`taskbot work`](#writing-the-code) and then
 [`taskbot submit`](#opening-the-pull-request) do, so it needs what they need:
 macOS, the Claude Agent SDK, `GITHUB_TOKEN` and a `[repos]` section for the repo.
 `taskbot check` says whether it can start. Without them, tickets are still
-planned, and you can run the two commands yourself.
+planned, a comment on the ticket says what is missing, and you can run the two
+commands yourself. There is no comment if you turned automatic coding off, or if the
+ticket has one of the `skip_labels`.
 
 | How it ends | What happens to the ticket |
 | --- | --- |
 | The tests pass and the reviewer has no blocking problems | The pull request is opened and the ticket moves to "In review". |
 | The tests pass, but blocking problems are left or the review failed | No pull request. The ticket gets the summary and the review and stays in "In progress". Run `taskbot submit` to open it anyway. |
+| The tests pass, but the pull request could not be opened | The ticket gets the reason and stays in "In progress". Run `taskbot submit` once the cause is fixed. Nothing is written again. |
 | The code could not be finished | The ticket gets the reason and moves to "Needs info". |
 
 - **Only new plans.** A ticket is queued when its plan is made. Tickets that
@@ -260,8 +265,9 @@ planned, and you can run the two commands yourself.
   codes it again. A feature without acceptance criteria in its description gets a
   new draft to approve first.
 - **Temporary failures**, such as a lost connection, are retried up to three
-  times in all. Coding that was cut off because taskbot stopped starts again when
-  it is next run. Each attempt has the full time and cost limit.
+  times in all. Coding that was cut off because taskbot stopped
+  [goes on](#going-on-after-an-interruption) when it is next run, which counts as one
+  of the three.
 - **Earlier work** in the ticket's folder is moved to `PAY-123.previous`, which
   replaces what was there.
 
@@ -295,7 +301,7 @@ test = ".venv/bin/python -m pytest"
 ```
 
 ```sh
-.venv/bin/taskbot work PAY-123
+.venv/bin/taskbot work PAY-123           # goes on if it was interrupted
 .venv/bin/taskbot work PAY-123 --fresh   # delete the earlier try and start again
 ```
 
@@ -322,6 +328,33 @@ the ticket. They do not stop you from submitting.
 One ticket may take 30 minutes and $5 of Claude's time, the review included, unless `[work]` says
 otherwise. The cost is Claude Code's own estimate at list prices, so the limit
 can be passed by a little.
+
+### Going on after an interruption
+
+What has been done is saved after every step (`taskbot/progress.py`). If taskbot, or
+the computer, stops in the middle, the work goes on when taskbot runs again:
+
+| Stopped during | It goes on by |
+| --- | --- |
+| Cloning or `setup` | Starting again. Nothing was spent on coding yet. |
+| Coding | Opening the same Claude conversation again, with the files as they were. |
+| The tests | Running them again on the same change. |
+| The review | Reviewing again. Nothing is coded again. |
+| Opening the pull request | Doing what is left. |
+
+The same happens when Claude can't be reached while it is coding. Time and money that were
+already used count toward the limits, and the time in between does not. The work
+starts again if what was saved is damaged, if you hand the ticket over again, or
+with `--fresh`.
+
+If taskbot was killed, Claude may have been left running. That is stopped before the
+work goes on.
+
+**What is kept of a run.** Every run is recorded in the database with its steps,
+tokens, cost and outcome. Its full trace, which is every message, command and
+result, goes to `~/.taskbot/traces/PAY-123/run-1` (`traces` under `[work]` changes
+the folder). Traces can quote the ticket, so they stay on this computer. Nothing
+deletes them. [`taskbot runs`](#what-was-done-and-what-it-cost) lists the runs.
 
 **What is kept out of reach.** Claude's file tools only work inside the clone.
 Every command, the tests included, runs in the macOS sandbox
@@ -365,6 +398,41 @@ prints before you submit.
 
 If you hand the same ticket over again after more work, its pull request is
 updated. A branch that has commits from someone else is left alone.
+
+### After the review
+
+`taskbot run` asks GitHub on every poll about the pull requests of the tickets in
+"In review" (`taskbot/merged.py`), including those that `taskbot submit` opened:
+
+| Pull request | What happens to the ticket |
+| --- | --- |
+| Merged | It gets a comment with the link and moves to "Done". |
+| Closed without merging | It gets a comment and moves to "Needs info". |
+| Open | Nothing. |
+
+What happened while taskbot was not running is seen on its next poll. A ticket that
+you moved to another column stays there. A pull request that is opened again after it
+was closed is not followed, so move that ticket yourself.
+
+## What was done and what it cost
+
+```sh
+.venv/bin/taskbot runs            # every run, the latest first
+.venv/bin/taskbot runs PAY-123    # one ticket, step by step, with its tokens and traces
+```
+
+```text
+RUN  TICKET   STARTED              TIME   COST  OUTCOME
+  3  PAY-124  2027-01-02 09:14   6m 02s  $0.88  failed: the tests still fail after 3 tries
+  2  PAY-123  2027-01-02 09:02   2m 31s  $0.35  pull request 9
+
+Total: 2 runs, $1.23
+```
+
+A run's cost includes the planning that led to it. Costs are estimates at list
+prices (`taskbot/cost.py`), so a proxy may charge something else. `~` marks a cost
+that was worked out from a session that was cut off, which is a little low. `?`
+means that a model's price or its tokens are not known.
 
 ## For later phases
 

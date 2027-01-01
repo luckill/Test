@@ -4,7 +4,8 @@
 ticket into "Ready for agent", which is what makes a repeat trigger for the
 same move a no-op, and records how that hand-off was triaged. `bot_comments`
 remembers which comments on a ticket the service posted itself. `jobs` is the
-queue of tickets to code.
+queue of tickets to code. `runs` and `run_steps` are the history of what Claude
+did, how it ended and what it cost.
 
 A database made by an earlier version gains the newer columns when it is opened.
 """
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 
+from .cost import Spend, Usage
 from .task import Draft, Task, TaskStatus, TaskType
 
 _SCHEMA = """
@@ -70,15 +72,49 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source        TEXT NOT NULL,
+    ticket_key    TEXT NOT NULL,
+    job_id        INTEGER,        -- NULL when it was started by hand
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT,
+    outcome       TEXT,           -- NULL while it runs
+    error         TEXT,           -- why it failed
+    tries         INTEGER,        -- how often the tests were run on the change
+    review_fixes  INTEGER,        -- rounds of fixes after a review
+    pull_request  INTEGER,
+    trace         TEXT            -- the folder with the full record
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          INTEGER REFERENCES runs (id),  -- NULL for planning that belongs to no run
+    source          TEXT NOT NULL,
+    ticket_key      TEXT NOT NULL,
+    kind            TEXT NOT NULL,  -- readiness | draft | plan | coding | review
+    model           TEXT NOT NULL,
+    started_at      TEXT NOT NULL,
+    ended_at        TEXT,           -- NULL while it runs
+    calls           INTEGER NOT NULL DEFAULT 0,
+    input           INTEGER NOT NULL DEFAULT 0,  -- tokens, here and below
+    output          INTEGER NOT NULL DEFAULT 0,
+    cache_read      INTEGER NOT NULL DEFAULT 0,
+    cache_write_5m  INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h  INTEGER NOT NULL DEFAULT 0,
+    cost_usd        REAL,           -- NULL when it is not known
+    approximate     INTEGER NOT NULL DEFAULT 0  -- 1 when worked out from the trace of a session that was cut off
+);
 """
 
 # Columns added after the first version, for databases that already exist.
 _ADDED_COLUMNS = (
+    ("handoffs", "failures", "INTEGER NOT NULL DEFAULT 0"),  # how often handling it failed
     ("tasks", "draft", "TEXT"),
     ("handoffs", "reply_kind", "TEXT"),
     ("tasks", "pushed_commit", "TEXT"),
     ("tasks", "pull_request", "INTEGER"),
     ("tasks", "pull_request_url", "TEXT"),
+    ("runs", "paused", "REAL NOT NULL DEFAULT 0"),  # seconds between an interruption and going on
 )
 
 # What a reply saved before `reply_kind` existed was, going by the classification.
@@ -125,6 +161,7 @@ class JobState(StrEnum):
     CODING = "coding"
     SUBMITTING = "submitting"
     HOLDING = "holding"
+    STUCK = "stuck"
     FAILING = "failing"
     DONE = "done"
     HELD = "held"
@@ -140,6 +177,58 @@ class Job:
     state: JobState
     attempts: int
     report: str | None
+
+
+class StepKind(StrEnum):
+    READINESS = "readiness"
+    DRAFT = "draft"
+    PLAN = "plan"
+    CODING = "coding"
+    REVIEW = "review"
+
+
+class RunOutcome(StrEnum):
+    CODED = "coded"  # finished, with nothing published yet
+    SUBMITTED = "submitted"  # its pull request was opened or updated
+    HELD = "held"  # written, but not published because of its review
+    FAILED = "failed"
+    CANCELLED = "cancelled"  # the ticket was moved or handed over again
+    INTERRUPTED = "interrupted"  # the service stopped
+
+
+@dataclass(frozen=True)
+class Step:
+    """One use of Claude for a ticket."""
+
+    id: int
+    run_id: int | None
+    source: str
+    ticket_key: str
+    kind: StepKind
+    model: str
+    started_at: str
+    ended_at: str | None
+    spend: Spend
+    approximate: bool
+
+
+@dataclass(frozen=True)
+class Run:
+    """One attempt at the code for a ticket."""
+
+    id: int
+    source: str
+    ticket_key: str
+    job_id: int | None
+    started_at: str
+    ended_at: str | None
+    outcome: RunOutcome | None
+    error: str | None
+    tries: int | None
+    review_fixes: int | None
+    pull_request: int | None
+    trace: str | None
+    paused: float = 0.0  # seconds in which nothing was done, between an interruption and going on
 
 
 class Store:
@@ -234,6 +323,14 @@ class Store:
             " AND status_change_id = ? AND acknowledged_at IS NULL",
             (_now(), source, ticket_key, status_change_id),
         )
+
+    def count_failure(self, source: str, ticket_key: str, status_change_id: str) -> int:
+        """Note that handling this hand-off failed. Returns how often that has happened, or 0 if it is not recorded."""
+        key = (source, ticket_key, status_change_id)
+        where = "WHERE source = ? AND ticket_key = ? AND status_change_id = ?"
+        self._db.execute(f"UPDATE handoffs SET failures = failures + 1 {where}", key)
+        row = self._db.execute(f"SELECT failures FROM handoffs {where}", key).fetchone()
+        return row["failures"] if row else 0
 
     def save_decision(
         self,
@@ -361,8 +458,8 @@ class Store:
         """The oldest job that is due. One that is queued waits until triage is through with its ticket."""
         row = self._db.execute(
             "SELECT jobs.* FROM jobs JOIN tasks USING (source, ticket_key) WHERE not_before <= ?"
-            " AND (state IN (?, ?, ?) OR (state = ? AND status = ?)) ORDER BY jobs.id LIMIT 1",
-            (now, str(JobState.SUBMITTING), str(JobState.HOLDING), str(JobState.FAILING),
+            " AND (state IN (?, ?, ?, ?) OR (state = ? AND status = ?)) ORDER BY jobs.id LIMIT 1",
+            (now, str(JobState.SUBMITTING), str(JobState.HOLDING), str(JobState.STUCK), str(JobState.FAILING),
              str(JobState.QUEUED), str(TaskStatus.IN_PROGRESS)),
         ).fetchone()
         return _job(row) if row else None
@@ -382,6 +479,117 @@ class Store:
             "UPDATE jobs SET state = ?, attempts = ?, not_before = ?, report = ?, updated_at = ? WHERE id = ?",
             (str(state), attempts, not_before, report, _now(), job_id),
         )
+
+    # -- history -----------------------------------------------------------
+
+    def start_run(self, source: str, ticket_key: str, job_id: int | None = None) -> int:
+        """Record that work on a ticket's code begins. Returns the run's id.
+
+        The planning since the ticket's last run becomes part of this one.
+        """
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            run_id = self._db.execute(
+                "INSERT INTO runs (source, ticket_key, job_id, started_at) VALUES (?, ?, ?, ?)",
+                (source, ticket_key, job_id, _now()),
+            ).lastrowid
+            self._db.execute(
+                "UPDATE run_steps SET run_id = ? WHERE source = ? AND ticket_key = ? AND run_id IS NULL"
+                " AND ended_at IS NOT NULL",
+                (run_id, source, ticket_key),
+            )
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        return run_id
+
+    def set_run_trace(self, run_id: int, trace: str) -> None:
+        self._db.execute("UPDATE runs SET trace = ? WHERE id = ?", (trace, run_id))
+
+    def finish_run(
+        self, run_id: int, outcome: RunOutcome, *, error: str | None = None, tries: int | None = None,
+        review_fixes: int | None = None, ended_at: str | None = None,
+    ) -> None:
+        self._db.execute(
+            "UPDATE runs SET ended_at = ?, outcome = ?, error = ?, tries = ?, review_fixes = ? WHERE id = ?",
+            (ended_at or _now(), str(outcome), error, tries, review_fixes, run_id),
+        )
+
+    def reopen_run(self, run_id: int) -> None:
+        """Go on with a run that was interrupted."""
+        row = self._db.execute("SELECT ended_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+        ended = row["ended_at"] or _now()
+        pause = (datetime.fromisoformat(_now()) - datetime.fromisoformat(ended)).total_seconds()
+        self._db.execute(
+            "UPDATE runs SET ended_at = NULL, outcome = NULL, error = NULL, paused = paused + ? WHERE id = ?",
+            (max(0.0, pause), run_id),
+        )
+
+    def set_run_outcome(
+        self, run_id: int, outcome: RunOutcome, *, error: str | None = None, pull_request: int | None = None
+    ) -> None:
+        """Record what became of a run whose code was finished."""
+        self._db.execute(
+            "UPDATE runs SET outcome = ?, error = ?, pull_request = COALESCE(?, pull_request) WHERE id = ?",
+            (str(outcome), error, pull_request, run_id),
+        )
+
+    def list_runs(self, ticket_key: str | None = None) -> list[Run]:
+        """The runs, the latest first."""
+        rows = self._db.execute(
+            "SELECT * FROM runs WHERE ? IS NULL OR ticket_key = ? ORDER BY id DESC", (ticket_key, ticket_key)
+        )
+        return [
+            Run(**{**dict(row), "outcome": RunOutcome(row["outcome"]) if row["outcome"] else None}) for row in rows
+        ]
+
+    def start_step(self, source: str, ticket_key: str, kind: StepKind, model: str, run_id: int | None = None) -> int:
+        """Record that Claude is put to work. Returns the step's id."""
+        return self._db.execute(
+            "INSERT INTO run_steps (run_id, source, ticket_key, kind, model, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, source, ticket_key, str(kind), model, _now()),
+        ).lastrowid
+
+    def finish_step(
+        self, step_id: int, spend: Spend, *, model: str | None = None, approximate: bool = False,
+        ended_at: str | None = None,
+    ) -> None:
+        """Record what a step used. `model` is the one that answered, if that is not the one that was asked."""
+        usage = spend.usage
+        self._db.execute(
+            "UPDATE run_steps SET ended_at = ?, calls = ?, input = ?, output = ?, cache_read = ?, cache_write_5m = ?,"
+            " cache_write_1h = ?, cost_usd = ?, approximate = ?, model = COALESCE(?, model) WHERE id = ?",
+            (ended_at or _now(), spend.calls, usage.input, usage.output, usage.cache_read, usage.cache_write_5m,
+             usage.cache_write_1h, spend.cost_usd, int(approximate), model, step_id),
+        )
+
+    def drop_step(self, step_id: int) -> None:
+        """Forget a step in which Claude was never reached."""
+        self._db.execute("DELETE FROM run_steps WHERE id = ?", (step_id,))
+
+    def list_steps(self, ticket_key: str | None = None) -> list[Step]:
+        """The steps in the order they were taken, with those that belong to no run."""
+        rows = self._db.execute(
+            "SELECT * FROM run_steps WHERE ? IS NULL OR ticket_key = ? ORDER BY id", (ticket_key, ticket_key)
+        )
+        return [_step(row) for row in rows]
+
+
+def _step(row: sqlite3.Row) -> Step:
+    usage = Usage(row["input"], row["output"], row["cache_read"], row["cache_write_5m"], row["cache_write_1h"])
+    return Step(
+        id=row["id"],
+        run_id=row["run_id"],
+        source=row["source"],
+        ticket_key=row["ticket_key"],
+        kind=StepKind(row["kind"]),
+        model=row["model"],
+        started_at=row["started_at"],
+        ended_at=row["ended_at"],
+        spend=Spend(row["calls"], usage, row["cost_usd"]),
+        approximate=bool(row["approximate"]),
+    )
 
 
 def _job(row: sqlite3.Row) -> Job:

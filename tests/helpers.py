@@ -67,6 +67,7 @@ def make_config(tmp_path, **overrides) -> Config:
         issue_types=dict(DEFAULT_ISSUE_TYPES),
         database_path=tmp_path / "tasks.db",
         webhook=None,
+        trace_folder=tmp_path / "traces",
     )
     values.update(overrides)
     return Config(**values)

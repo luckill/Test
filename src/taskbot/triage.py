@@ -28,19 +28,21 @@ to "Needs info".
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Callable
+from typing import Any, Callable, Iterator
 
 import anthropic
 
 from .config import Column
+from .cost import Spend, call_spend
 from .draft import write_draft
 from .jira import JiraClient
-from .llm import DEFAULT_MODEL, ModelError
+from .llm import DEFAULT_MODEL, ModelError, OnUsage
 from .plan import write_plan
 from .readiness import FieldStatus, Readiness, check_readiness
-from .store import Handoff, Store, StoredTask
+from .store import Handoff, StepKind, Store, StoredTask
 from .task import Draft, Task, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -161,6 +163,15 @@ def failure_comment(error: Exception) -> str:
     )
 
 
+def not_started_comment(ticket_key: str, reason: str) -> str:
+    return (
+        f"The plan is ready, but I can't start coding.\n\nReason: {reason}\n\n"
+        "Once that is fixed and taskbot is restarted, move the ticket back to **Ready for agent**. I will plan it "
+        f"again and start. To keep this plan, run `taskbot work {ticket_key}` and then `taskbot submit {ticket_key}` "
+        "instead."
+    )
+
+
 def start_work(task: StoredTask) -> None:
     """Called when a task is ready to implement and coding does not start by itself. See `queue_work` in cli.py."""
     log.info("%s: ready to implement in %s; run: taskbot work %s", task.task.ticket_key, task.task.repo, task.task.ticket_key)
@@ -174,13 +185,16 @@ def triage(
     store: Store,
     claude: anthropic.Anthropic,
     model: str = DEFAULT_MODEL,
-    start: Callable[[StoredTask], None] = start_work,
+    start: Callable[[StoredTask], str | None] = start_work,
 ) -> Classification | None:
     """Answer a hand-off and carry the answer out.
 
     Returns the story's classification, or None when the story was not
     assessed: the model gave no usable answer, or the hand-off approved a
     draft.
+
+    `start` is called with a task that is ready to implement. If something in
+    the setup keeps it from being coded, it returns what, and the ticket is told.
 
     The decision is saved before anything is done on the ticket, and each
     step is skipped if it already happened, so a run that fails part-way is
@@ -202,7 +216,7 @@ def triage(
             # Intake has already made the approved draft the task.
             decision = Decision(None, APPROVED, APPROVED_COMMENT)
         else:
-            decision = _decide(task, claude, model)
+            decision = _decide(task, claude, model, store)
         store.save_decision(*key, decision.classification, decision.kind, decision.reply, decision.plan, decision.draft)
         classification, kind, reply = decision.classification, decision.kind, decision.reply
 
@@ -211,24 +225,31 @@ def triage(
         store.record_comment(*key, kind, jira.post_comment(task.ticket_key, reply))
     jira.move_ticket(task.ticket_key, column)
     if kind in _STARTS_WORK:
-        start(store.get_task(task.source, task.ticket_key))
+        obstacle = start(store.get_task(task.source, task.ticket_key))
+        if obstacle and not store.has_comment(*key, "not_started"):
+            text = not_started_comment(task.ticket_key, obstacle)
+            store.record_comment(*key, "not_started", jira.post_comment(task.ticket_key, text))
     store.mark_triaged(*key, status)
     log.info("%s: story is %s; answered with %s", task.ticket_key, classification or "not assessed", kind)
     return classification
 
 
-def _decide(task: Task, claude: anthropic.Anthropic, model: str) -> Decision:
+def _decide(task: Task, claude: anthropic.Anthropic, model: str, store: Store) -> Decision:
     """Ask the model about the story and choose the answer."""
     try:
-        readiness = check_readiness(task, claude, model)
+        with _recorded(store, task, StepKind.READINESS, model) as on_usage:
+            readiness = check_readiness(task, claude, model, on_usage)
         classification = classify(readiness)
         if classification is Classification.COMPLETE:
-            plan = write_plan(task, claude, model)
+            with _recorded(store, task, StepKind.PLAN, model) as on_usage:
+                plan = write_plan(task, claude, model, on_usage)
             return Decision(classification, PLAN, plan_comment(plan), plan=plan)
         if classification is Classification.NONE and readiness.story.status is not FieldStatus.MISSING:
-            draft = write_draft(task, claude, model)
+            with _recorded(store, task, StepKind.DRAFT, model) as on_usage:
+                draft = write_draft(task, claude, model, on_usage)
             # The plan is written for the task as it will be once the draft is approved.
-            plan = write_plan(draft.apply(task), claude, model)
+            with _recorded(store, task, StepKind.PLAN, model) as on_usage:
+                plan = write_plan(draft.apply(task), claude, model, on_usage)
             return Decision(classification, DRAFT, draft_comment(draft, plan), plan=plan, draft=draft)
         # A story with gaps, or a ticket that says nothing to draft from.
         return Decision(classification, QUESTIONS, questions_comment(readiness))
@@ -236,6 +257,30 @@ def _decide(task: Task, claude: anthropic.Anthropic, model: str) -> Decision:
         # Retrying would ask the same question again and pay for it again.
         log.warning("%s: could not be assessed: %s", task.ticket_key, error)
         return Decision(None, FAILED, failure_comment(error))
+
+
+@contextmanager
+def _recorded(store: Store, task: Task, kind: StepKind, model: str) -> Iterator[OnUsage]:
+    """Save a model call in the history with what it cost, also when its answer is of no use.
+
+    A call that got no answer leaves nothing: it has no known cost, and it is
+    made again on every poll until it succeeds.
+    """
+    step = store.start_step(task.source, task.ticket_key, kind, model)
+    spend, answered_by = Spend(), None
+
+    def on_usage(answering_model: str, usage: Any) -> None:
+        nonlocal spend, answered_by
+        spend += call_spend(answering_model, usage)
+        answered_by = answering_model
+
+    try:
+        yield on_usage
+    finally:
+        if spend.calls:
+            store.finish_step(step, spend, model=answered_by)
+        else:
+            store.drop_step(step)
 
 
 def _one_line(text: str) -> str:

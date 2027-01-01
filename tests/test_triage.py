@@ -5,6 +5,7 @@ from functools import partial
 import pytest
 
 from helpers import STORY_DOC, FakeClaude, FakeJira, bullets, doc, drafted, field, heading, make_config, para, verdict
+from taskbot.cost import Usage
 from taskbot.intake import Outcome, poll
 from taskbot.readiness import CriterionCheck, FieldCheck, FieldStatus, Readiness
 from taskbot.store import Handoff, Store
@@ -502,6 +503,54 @@ def test_a_jira_failure_is_finished_later_without_asking_or_posting_twice(world,
     assert world.started == ["PAY-1"]
 
 
+def test_a_planning_failure_that_goes_on_is_told_once_and_still_retried(world):
+    world.claude.verdict = verdict([True, True])
+    world.claude.fail_next = [500] * 5
+    world.hand_over()
+    world.poll()
+    assert world.site.comment_texts("PAY-1") == ["Task received"]
+    for _ in range(3):
+        world.poll()
+    received, told = world.site.comment_texts("PAY-1")
+    assert "not been able to plan this ticket yet, after 3 attempts" in told
+    assert "Claude answered with an error (500)" in told and "simulated failure" not in told
+    assert world.status() == "Ready for agent"
+
+    world.poll()
+    assert world.status() == "In progress" and world.started == ["PAY-1"]
+    assert len(world.site.comments("PAY-1")) == 3  # the plan
+
+    # Another hand-off starts to count again.
+    world.claude.fail_next = [500] * 2
+    world.hand_over()
+    world.poll()
+    assert len(world.site.comments("PAY-1")) == 3
+
+
+def test_a_change_jira_keeps_refusing_is_told_too(world):
+    world.claude.verdict = verdict([True, True])
+    real = world.jira._transport
+    refuse = lambda m, url, h, b: (403, {}, b"no permission") if url.endswith("/transitions") else real(m, url, h, b)
+    world.jira._transport = refuse
+    world.hand_over()
+    for _ in range(4):
+        world.poll()
+    told = world.site.comment_texts("PAY-1")
+    assert len(told) == 3 and "Jira did not accept a change" in told[-1] and "no permission" in told[-1]
+
+
+def test_a_failure_that_cannot_be_told_is_told_later(world):
+    world.claude.verdict = verdict([True, True])
+    world.claude.fail_next = [500] * 4
+    world.hand_over()
+    world.poll()
+    world.fail_jira_once("POST", "/comment")
+    world.poll()
+    assert len(world.site.comments("PAY-1")) == 1
+    world.poll()
+    assert "after 4 attempts" in world.site.comment_texts("PAY-1")[-1]
+
+
 # -- bugs and chores --------------------------------------------------------
 
 @pytest.mark.parametrize("issue_type, done_when", [
@@ -537,3 +586,48 @@ def test_criteria_on_a_bug_are_still_checked(world):
     world.claude.verdict = verdict([True, ERRORS_QUESTION])
     world.hand_over()  # PAY-1 is a bug with two criteria
     assert world.status() == "Needs info"
+
+
+# -- the history of what was spent -------------------------------------------
+
+def steps(world, key="PAY-1"):
+    return [(str(step.kind), step.run_id, step.spend.calls, step.spend.usage) for step in world.store.list_steps(key)]
+
+
+def test_planning_calls_are_recorded_with_their_cost(world):
+    world.claude.verdict = verdict([True, True])
+    world.hand_over()
+    used = Usage(input=10, output=20)
+    assert steps(world) == [("readiness", None, 1, used), ("plan", None, 1, used)]
+    for step in world.store.list_steps():
+        assert step.model == "claude-opus-5-5" and step.ended_at and not step.approximate
+        assert step.spend.cost_usd == pytest.approx(0.00044)
+
+
+def test_a_draft_is_recorded_too_and_approving_it_costs_nothing(world):
+    hand_over_without_criteria(world)
+    kinds = ["readiness", "draft", "plan"]
+    assert [step[0] for step in steps(world, "PAY-2")] == kinds
+    world.hand_over("PAY-2")
+    assert world.status("PAY-2") == "In progress"
+    assert [step[0] for step in steps(world, "PAY-2")] == kinds
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda claude: setattr(claude, "refuse", True),
+    lambda claude: setattr(claude, "verdict", {"story": "not what was asked for"}),
+])
+def test_an_answer_that_cannot_be_used_was_still_paid_for(world, spoil):
+    spoil(world.claude)
+    world.hand_over()
+    assert world.status() == "Needs info"
+    assert steps(world) == [("readiness", None, 1, Usage(input=10, output=20))]
+
+
+def test_a_call_without_an_answer_leaves_nothing_behind(world):
+    world.claude.verdict = verdict([True, True])
+    world.claude.fail_next = [500]
+    world.hand_over()
+    assert steps(world) == []
+    world.poll()
+    assert [step[0] for step in steps(world)] == ["readiness", "plan"]

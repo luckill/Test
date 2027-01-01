@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .cost import Spend, reported_spend, session_spend, session_total
 from .sandbox import Sandbox
+from .trace import session_files
 
 READ_TOOLS = ["Read", "Glob", "Grep"]
 EDIT_TOOLS = ["Edit", "Write"]
@@ -35,9 +37,11 @@ class AgentResult:
     ok: bool
     text: str  # the agent's closing message, or why it stopped
     session_id: str | None
-    cost_usd: float  # an estimate, at list prices
+    cost_usd: float  # of this run alone, as an estimate at list prices
     data: Any = None  # the answer, when a schema was given
     temporary: bool = False  # whether it stopped for a reason that may pass, such as a lost connection
+    spend: Spend | None = None  # the cost with its tokens
+    approximate: bool = False  # whether the spend was worked out from the saved session
 
 
 def require_sdk() -> None:
@@ -65,7 +69,7 @@ async def _run_agent(
     schema: dict[str, Any] | None = None,  # asks for the answer as data of this shape
 ) -> AgentResult:
     from claude_agent_sdk import (
-        ClaudeAgentOptions, ClaudeSDKError, ResultMessage, create_sdk_mcp_server, query, tool,
+        AssistantMessage, ClaudeAgentOptions, ClaudeSDKError, ResultMessage, create_sdk_mcp_server, query, tool,
     )
 
     deadline = time.monotonic() + timeout
@@ -102,26 +106,37 @@ async def _run_agent(
         output_format={"type": "json_schema", "schema": schema} if schema else None,
         env={**dict.fromkeys(_WITHHELD, ""), "CLAUDE_CONFIG_DIR": str(state)},
     )
-    result = None
+    # Claude Code reports a session as a whole, so what it used earlier is taken off.
+    before = {file: session_spend(file) for file in session_files(state)}
+    earlier = next((session_total(file) for file in before if file.stem == session_id), Spend())
+    result, calls, stopped, temporary = None, set(), None, False
     try:
         async with asyncio.timeout(timeout):
             async for message in query(prompt=prompt, options=options):
-                if isinstance(message, ResultMessage):
+                if isinstance(message, AssistantMessage):
+                    calls.add(message.message_id)
+                elif isinstance(message, ResultMessage):
                     result = message
     except TimeoutError:
-        return AgentResult(False, "the time limit was reached", session_id, 0.0)
+        stopped = "the time limit was reached"
     except ClaudeSDKError as error:
         # The SDK may raise after it has delivered a result that says what went wrong.
-        if result is None:
-            return AgentResult(False, f"Claude Code failed: {error}", session_id, 0.0, temporary=True)
+        stopped, temporary = f"Claude Code failed: {error}", True
     if result is None:
-        return AgentResult(False, "Claude Code ended without a result", session_id, 0.0, temporary=True)
+        spend = sum((session_spend(file) - before.get(file, Spend()) for file in session_files(state)), Spend())
+        return AgentResult(
+            False, stopped or "Claude Code ended without a result", session_id, spend.cost_usd or 0.0,
+            temporary=temporary or stopped is None, spend=spend, approximate=True,
+        )
+    spend = reported_spend(len(calls), result.model_usage or {}, result.total_cost_usd) - earlier
+    timed_out = stopped is not None and not temporary
     return AgentResult(
-        ok=result.subtype == "success" and not result.is_error,
-        text=result.result or "; ".join(result.errors or []) or result.subtype,
+        ok=result.subtype == "success" and not result.is_error and not timed_out,
+        text=stopped if timed_out else result.result or "; ".join(result.errors or []) or result.subtype,
         session_id=result.session_id,
-        cost_usd=result.total_cost_usd or 0.0,
+        cost_usd=spend.cost_usd or 0.0,
         data=result.structured_output,
         # Reaching a limit has a subtype of its own. This is a failed call to the API.
         temporary=result.subtype == "success" and result.is_error,
+        spend=spend,
     )
